@@ -1,0 +1,6 @@
+__pycache__/
+/ctp_trader_probe
+/.ctp-probe-flow.*/
+/.ctpc-flow-*/
+/.paperctp-check-*/
+/compat/build/

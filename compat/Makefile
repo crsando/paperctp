@@ -1,0 +1,62 @@
+CXX ?= c++
+PYTHON ?= python3
+SDK_ROOT ?= ../../ctp.luajit/lib
+BUILD ?= build
+MAC_SDK := $(SDK_ROOT)/ctp-6.7.13-macos
+LINUX_SDK := $(SDK_ROOT)/ctp-6.7.10
+FRAMEWORK := $(BUILD)/thosttraderapi_se.framework
+FRAMEWORK_BINARY := $(FRAMEWORK)/Versions/A/thosttraderapi_se
+FRAMEWORK_ID := @rpath/thosttraderapi_se.framework/Versions/A/thosttraderapi_se
+LINUX_LIBRARY := $(BUILD)/libthosttraderapi_se.so
+MAC_GEN := $(BUILD)/generated/mac
+LINUX_GEN := $(BUILD)/generated/linux
+COMMON := -std=c++17 -pthread -Wall -Wextra
+MAC_FLAGS := -arch arm64 -DPAPERCTP_MAC_SDK -isystem $(MAC_SDK) -I$(MAC_GEN)
+LINUX_FLAGS := -DPAPERCTP_LINUX_SDK -isystem $(LINUX_SDK) -I$(LINUX_GEN)
+SOURCES := src/trader.cpp
+HOST := $(shell uname -s):$(shell uname -m)
+DEFAULT_LIBDIR := $(if $(filter Darwin:arm64,$(HOST)),../../ctp.luajit/build/ctp-6.7.13-macos,../../ctp.luajit/build/ctp-6.7.10)
+LIBDIR ?= $(DEFAULT_LIBDIR)
+PROVIDER_DIR = $(LIBDIR)/providers/paperctp
+
+.PHONY: all mac linux install syntax syntax-mac syntax-linux
+all: $(if $(filter Darwin:arm64,$(HOST)),mac,$(if $(filter Linux:x86_64,$(HOST)),linux))
+	$(if $(filter Darwin:arm64 Linux:x86_64,$(HOST)),,$(error Unsupported platform $(HOST)))
+
+mac: $(FRAMEWORK_BINARY)
+linux: $(LINUX_LIBRARY)
+syntax: syntax-mac syntax-linux
+
+install: all
+	mkdir -p "$(PROVIDER_DIR)"
+ifeq ($(HOST),Darwin:arm64)
+	rm -rf "$(PROVIDER_DIR)/thosttraderapi_se.framework"
+	cp -R "$(FRAMEWORK)" "$(PROVIDER_DIR)/"
+else ifeq ($(HOST),Linux:x86_64)
+	install -m 0755 "$(LINUX_LIBRARY)" "$(PROVIDER_DIR)/"
+endif
+
+$(MAC_GEN)/autostub.h: $(MAC_SDK)/ThostFtdcTraderApi.h tools/gen_autostub.py
+	mkdir -p $(@D)
+	$(PYTHON) tools/gen_autostub.py --header "$<" --out "$@"
+
+$(LINUX_GEN)/autostub.h: $(LINUX_SDK)/ThostFtdcTraderApi.h tools/gen_autostub.py
+	mkdir -p $(@D)
+	$(PYTHON) tools/gen_autostub.py --header "$<" --out "$@"
+
+$(FRAMEWORK_BINARY): $(SOURCES) $(MAC_GEN)/autostub.h Makefile
+	mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(MAC_FLAGS) -dynamiclib $(SOURCES) $(LDFLAGS) \
+		-install_name $(FRAMEWORK_ID) -compatibility_version 1.0.0 -current_version 1.0.0 -o "$@"
+	ln -sfn A $(FRAMEWORK)/Versions/Current
+	ln -sfn Versions/Current/thosttraderapi_se $(FRAMEWORK)/thosttraderapi_se
+
+$(LINUX_LIBRARY): $(SOURCES) $(LINUX_GEN)/autostub.h Makefile
+	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(LINUX_FLAGS) -m64 -fPIC -shared $(SOURCES) $(LDFLAGS) \
+		-Wl,-soname,libthosttraderapi_se.so -o "$@"
+
+syntax-mac: $(MAC_GEN)/autostub.h
+	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(MAC_FLAGS) -fsyntax-only $(SOURCES)
+
+syntax-linux: $(LINUX_GEN)/autostub.h
+	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(LINUX_FLAGS) -fsyntax-only $(SOURCES)

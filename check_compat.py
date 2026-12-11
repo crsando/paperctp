@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Exercise paper trading through the original ctp.luajit build and example."""
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from exchange import load_replay
+from market import Market
+from paper_server import start_server
+
+PROJECT = Path(__file__).resolve().parent
+CLIENT = PROJECT.parent / "ctp.luajit"
+
+
+async def run_lua(script, *args, env, cwd):
+    process = await asyncio.create_subprocess_exec(
+        "luajit", str(script), *args, env=env, cwd=cwd,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 20)
+    except asyncio.TimeoutError:
+        if process.returncode is None:
+            process.kill()
+        await process.communicate()
+        raise RuntimeError(f"{script.name} timed out") from None
+    output = stdout.decode(errors="replace")
+    print(output, end="")
+    if process.returncode:
+        raise RuntimeError(f"{script.name} failed with status {process.returncode}")
+    return output
+
+
+async def check(libdir, trader):
+    with TemporaryDirectory(prefix=".paperctp-check-", dir=PROJECT) as directory:
+        work = Path(directory)
+        flow = work / "flow"
+        flow.mkdir()
+        profile = work / "home" / ".ctp.luajit" / "accounts.lua"
+        profile.parent.mkdir(parents=True)
+        env = dict(os.environ, HOME=str(work / "home"), CTPC_LIBDIR=str(libdir.resolve()),
+                   CTPC_PROVIDER_PAPERCTP=str(trader.resolve()),
+                   CTPC_FLOW_DIR=str(flow), LUA_PATH=f"{CLIENT}/lua/?.lua;{CLIENT}/lua/?/init.lua;;")
+        market = Market.load(PROJECT / "demo_market.json")
+        market.day = "20270104"
+        replay_path = work / "ticks.jsonl"
+        ticks = [dict(type="TICK", trading_day=market.day, symbol="IF2701", bid="3900",
+                      ask=ask, last=ask, lower="3800", upper="4100", bid_volume=2,
+                      ask_volume=volume, time=time)
+                 for ask, volume, time in (("3900.2", 1, "09:31:01"), ("3900.4", 3, "09:31:02"))]
+        next_day = "20270105"
+        ticks.extend((dict(type="DAY", trading_day=next_day),
+                      dict(type="TICK", trading_day=next_day, symbol="rb2701", bid=3500, ask=3501,
+                           last=3500, lower=3300, upper=3700, bid_volume=4, ask_volume=2, time="09:30:00")))
+        replay_path.write_text("\n".join(map(json.dumps, ticks)), encoding="ascii")
+        async with await start_server(0, market, state_path=work / "paper.sqlite",
+                                      replay=load_replay(replay_path, market)) as server:
+            port = server.sockets[0].getsockname()[1]
+            profile.write_text(f'''return {{ trader = {{ paper = {{
+    front_addr = "tcp://127.0.0.1:{port}", broker = "9999", user = "paper", pass = "paper",
+    app_id = "paper", auth_code = "0000000000000000", production = false, ctp_ver = "paperctp",
+}} }} }}
+''', encoding="ascii")
+            await run_lua(PROJECT / "check_compat.lua", str(port), "--replay", env=env, cwd=work)
+            example = CLIENT / "examples" / "trade.lua"
+            dry_run = await run_lua(example, "paper", "buy", "rb2701", "--dry-run", env=env, cwd=work)
+            if "buy rb2701(SHFE) 1 手 @ 3503  [open 1" not in dry_run or "OrderSysID=" in dry_run:
+                raise RuntimeError("trade.lua did not produce the expected dry-run plan")
+            fill = await run_lua(example, "paper", "sell", "rb2701", env=env, cwd=work)
+            if ("sell rb2701(SHFE) 1 手 @ 3498  [close_yesterday 1" not in fill
+                    or "close_yesterday: filled  OrderSysID=" not in fill):
+                raise RuntimeError("trade.lua did not fill the paper close-yesterday order")
+            missing = await run_lua(example, "paper", "buy", "cu2701", "--dry-run", env=env, cwd=work)
+            if "error: query_depth_market_data: no market data" not in missing or "OrderSysID=" in missing:
+                raise RuntimeError("trade.lua did not report the missing quote")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--libdir", type=Path, required=True)
+    parser.add_argument("--trader", type=Path, required=True)
+    args = parser.parse_args()
+    asyncio.run(check(args.libdir, args.trader))
+
+
+if __name__ == "__main__":
+    main()

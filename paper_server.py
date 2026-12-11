@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Run a loopback-only paper trading simulator with a tab-separated protocol."""
+
+import argparse
+import asyncio
+from decimal import Decimal
+import re
+import sqlite3
+
+from exchange import (
+    Exchange, LAST_PRICE_TRIGGERS, LIVE, Order, RequestError, clock_time, load_replay, require,
+)
+from market import MAX_INT, PRICE, SPLIT_EXCHANGES, Market, Position, parse_quote, trading_day
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 18614
+MAX_LINE = 4096
+MAX_PUSH_BUFFER = 1024 * 1024
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@-]{1,80}")
+UNSIGNED = re.compile(r"[0-9]{1,10}")
+ORDER_REF = re.compile(r"[0-9]{1,12}")
+ARG_COUNTS = {
+    "HELLO": (0, 1), "AUTH": (4,), "LOGIN": (3,), "SETTLE": (3,), "ACCOUNT": (3,),
+    "POSITIONS": (1, 5), "ORDERS": (1, 8), "TRADES": (1, 8),
+    "INSTRUMENT": (2, 5), "DEPTH": (3,), "INSERT": (7, 10, 12), "CANCEL": (3,),
+    "TICK": (11,), "DAY": (2,), "STEP": (1,), "SETTLEMENTS": (1, 2),
+}
+MUTATING = {"LOGIN", "INSERT", "CANCEL", "TICK", "DAY", "STEP"}
+
+
+def request_id(value):
+    return UNSIGNED.fullmatch(value) is not None and int(value) <= MAX_INT
+
+
+def rows(command, id_, data):
+    if not data:
+        return [("EMPTY", id_, command)]
+    return [(command, id_, str(int(index == len(data))), *row)
+            for index, row in enumerate(data, 1)]
+
+
+class Session:
+    def __init__(self, exchange):
+        self.exchange = exchange
+        self.session_id = None
+        self.state = "connected"
+        self.identity = None
+        self.extended = False
+
+    @property
+    def account(self):
+        return self.exchange.accounts[self.identity]
+
+    def command(self, command, args):
+        exchange = self.exchange
+        if command == "HELLO":
+            require(not args or args == ["2"], "1", "Unsupported protocol version")
+            self.advance("connected", "hello")
+            self.extended = bool(args)
+            return [("OK",)]
+        if command == "AUTH":
+            _, broker, user, app = args
+            self.validate_identifiers(broker, user, app)
+            self.advance("hello", "authenticated")
+            self.identity = (broker, user)
+            return [(command, *args)]
+        if command == "LOGIN":
+            self.check_identity(*args[1:])
+            self.advance("authenticated", "logged_in")
+            account = exchange.account(self.identity)
+            self.session_id = str(exchange.next_session)
+            exchange.next_session += 1
+            max_ref = str(max(account.orders, default=0))
+            return [(command, *args, exchange.day, "1", self.session_id, max_ref)]
+        if command == "SETTLE":
+            self.check_identity(*args[1:])
+            require(self.state in ("logged_in", "settled"), "2", "Unexpected session state")
+            self.state = "settled"
+            return [(command, *args, exchange.day, clock_time())]
+        if command in ("TICK", "DAY", "STEP"):
+            require(self.state != "connected", "2", "HELLO required")
+            return self.market_command(command, args)
+
+        require(self.state == "settled", "2", "Settlement required")
+        id_, *filters = args
+        if command == "ACCOUNT":
+            self.check_identity(*filters)
+            amounts = self.account.funds(exchange)
+            if not self.extended:
+                amounts = amounts[:2]
+            return [(command, *args, *(format(amount, ".2f") for amount in amounts))]
+        if command == "SETTLEMENTS":
+            try:
+                day = trading_day(filters[0]) if filters and filters[0] else None
+            except ValueError as error:
+                raise RequestError("1", str(error)) from error
+            return rows(command, id_, [(date, *(format(amount, ".2f") for amount in amounts))
+                                       for date, *amounts in self.account.settlements if not day or date == day])
+        if command == "INSERT":
+            return self.insert(id_, *filters)
+        if command == "CANCEL":
+            return [self.cancel(id_, *filters)]
+        if command == "INSTRUMENT":
+            symbol, venue, exchange_symbol, product = (filters + [""] * 3)[:4]
+            data = [(name, item.exchange, item.product, str(item.tick), str(item.multiplier))
+                    for name, item in sorted(exchange.instruments.items())
+                    if (not symbol or name == symbol) and (not venue or item.exchange == venue)
+                    and (not exchange_symbol or name == exchange_symbol)
+                    and (not product or item.product == product)]
+        elif command == "DEPTH":
+            symbol, venue = filters
+            data = [(name, exchange.instruments[name].exchange, str(quote.bid), str(quote.ask),
+                     str(quote.last), str(quote.lower), str(quote.upper), str(quote.bid_volume),
+                     str(quote.ask_volume), quote.time)
+                    for name, quote in sorted(exchange.quotes.items())
+                    if (not symbol or name == symbol)
+                    and (not venue or exchange.instruments[name].exchange == venue)]
+            require(data, "5", "No market data configured")
+        else:
+            broker, investor, symbol, venue, key, since, until = (filters + [""] * 7)[:7]
+            self.check_identity(broker, investor, optional=True)
+            if command == "POSITIONS":
+                data = self.position_rows(symbol, venue)
+            else:
+                orders = command == "ORDERS"
+                records = ([order.row(self.extended) for order in self.account.orders.values()]
+                           if orders else [trade if self.extended else trade[:10] for trade in self.account.trades])
+                key_column, time_column = (3, 11) if orders else (4, 9)
+                data = [row for row in records if (not symbol or row[0] == symbol)
+                        and (not venue or row[1] == venue) and (not key or row[key_column] == key)
+                        and (not since or row[time_column] >= since) and (not until or row[time_column] <= until)]
+        return rows(command, id_, data)
+
+    def market_command(self, command, args):
+        exchange = self.exchange
+        id_ = args[0]
+        previous = exchange.day
+        if command == "STEP":
+            advanced = exchange.step()
+            response = ("STEP", id_, str(exchange.cursor), exchange.day, "OK" if advanced else "EOF")
+        else:
+            try:
+                day = trading_day(args[1])
+                if command == "TICK":
+                    symbol = args[2]
+                    require(symbol in exchange.instruments, "5", "Unknown instrument")
+                    values = args[3:]
+                    require(all(request_id(value) for value in values[5:7]), "1", "Invalid quote volume")
+                    row = dict(zip(("bid", "ask", "last", "lower", "upper", "bid_volume", "ask_volume", "time"),
+                                   values[:5] + [int(value) for value in values[5:7]] + values[7:]))
+                    exchange.tick(day, symbol, parse_quote(symbol, exchange.instruments[symbol], row))
+                else:
+                    exchange.roll(day)
+            except RequestError:
+                raise
+            except ValueError as error:
+                raise RequestError("1", str(error)) from error
+            response = (command, id_, day)
+        if exchange.day != previous:
+            exchange.notify(None, "DAY", (exchange.day,))
+        return [response]
+
+    def advance(self, expected, next_state):
+        require(self.state == expected, "2", "Unexpected session state")
+        self.state = next_state
+
+    @staticmethod
+    def validate_identifiers(*fields):
+        require(all(IDENTIFIER.fullmatch(item) for item in fields), "1", "Invalid identifier")
+
+    def check_identity(self, broker, investor, optional=False):
+        require(self.identity is not None, "2", "Authentication required")
+        for value, expected in zip((broker, investor), self.identity):
+            if value or not optional:
+                self.validate_identifiers(value)
+                require(value == expected, "3", "Identity mismatch")
+
+    def position_rows(self, symbol_filter, exchange_filter):
+        data = []
+        positions = self.account.positions
+        pairs = sorted({(symbol, side) for symbol, side, _ in positions})
+        for symbol, side in pairs:
+            venue = self.exchange.instruments[symbol].exchange
+            if (symbol_filter and symbol != symbol_filter) or (exchange_filter and venue != exchange_filter):
+                continue
+            today = positions.get((symbol, side, "1"), Position())
+            yesterday = positions.get((symbol, side, "2"), Position())
+            if venue in SPLIT_EXCHANGES:
+                buckets = (("1", today.volume, 0, today.frozen), ("2", 0, yesterday.volume, yesterday.frozen))
+            else:
+                buckets = (("1", today.volume, yesterday.volume, today.frozen + yesterday.frozen),)
+            for date, td, yd, frozen in buckets:
+                if td + yd:
+                    data.append((symbol, venue, side, date, str(td + yd), str(td), str(yd), str(frozen)))
+        return data
+
+    def insert(self, id_, symbol, ref, direction, offset, price, volume,
+               price_type="2", tif="3", volume_condition="1", condition="1", stop_price="0"):
+        exchange = self.exchange
+        account = self.account
+        instrument = exchange.instruments.get(symbol)
+        require(instrument is not None, "5", "Unknown instrument")
+        require(ORDER_REF.fullmatch(ref), "1", "Invalid order reference")
+        require(direction in ("0", "1") and offset in ("0", "1", "3", "4"),
+                "1", "Unsupported direction or offset")
+        require(price_type in ("1", "2", "4") and tif in ("1", "3") and volume_condition in ("1", "3")
+                and (tif == "1" or (price_type == "2" and volume_condition == "1")),
+                "1", "Unsupported order type")
+        require(PRICE.fullmatch(stop_price), "1", "Invalid stop price")
+        stop = Decimal(stop_price)
+        if condition == "1":
+            require(not stop, "1", "Immediate order stop price must be zero")
+        else:
+            require(condition in LAST_PRICE_TRIGGERS and tif == "3", "1", "Unsupported trigger condition")
+            require(stop > 0 and stop % instrument.tick == 0, "1", "Invalid stop price")
+        require(request_id(volume) and int(volume) > 0, "1", "Invalid volume")
+        key = int(ref)
+        require(key not in account.orders, "4", "Duplicate order reference")
+        quote = exchange.quotes.get(symbol)
+        if price_type == "2":
+            require(PRICE.fullmatch(price) and Decimal(price) > 0, "1", "Invalid limit price")
+            limit = Decimal(price)
+            require(limit % instrument.tick == 0, "1", "Limit price is off tick")
+            require(not quote or quote.lower <= limit <= quote.upper, "1", "Limit price outside daily limits")
+            risk_price = quote.upper if quote and direction == "1" else limit
+        else:
+            require(PRICE.fullmatch(price) and Decimal(price) == 0, "1", "Market/last-price order price must be zero")
+            require(quote is not None, "5", "No market data configured")
+            risk_price = quote.ask if direction == "0" else quote.bid
+
+        order = Order(symbol, instrument.exchange, ref, str(exchange.next_system), direction, offset,
+                      price, int(volume), id_, quote.time if quote else clock_time(), exchange.day,
+                      self.session_id, price_type, tif, volume_condition,
+                      condition=condition, stop_price=stop_price)
+        if offset == "0":
+            order.margin_unit = risk_price * instrument.multiplier * instrument.margin_rate
+            require(account.funds(exchange)[1] >= order.volume * (order.margin_unit + instrument.open_fee),
+                    "6", "Insufficient available funds")
+            held = sum(account.positions.get((symbol, order.open_side, date), Position()).volume
+                       for date in ("1", "2"))
+            require(held + order.volume <= MAX_INT, "6", "Position size overflow")
+        else:
+            account.reserve(order)
+        exchange.next_system += 1
+        if condition == "1":
+            exchange.queue_order(order)
+        else:
+            order.status = "b"
+        account.orders[key] = order
+        accepted = order.row(True)
+        exchange.notify(self.identity, "ACK", accepted)
+        exchange.match(symbol)
+        if tif == "1" and order.status in LIVE:
+            account.release(order, ioc=True)
+            exchange.notify(self.identity, "ORDER", order.row(True))
+        return [("ORDER", id_, *self.order_fields(accepted))]
+
+    def cancel(self, id_, ref, sysid):
+        require((ref or sysid) and (not ref or ORDER_REF.fullmatch(ref))
+                and (not sysid or ORDER_REF.fullmatch(sysid)), "1", "Invalid order identifier")
+        orders = self.account.orders
+        if ref:
+            order = orders.get(int(ref))
+        else:
+            order = next((entry for entry in orders.values() if entry.sysid == sysid), None)
+        require(order is not None and (not sysid or order.sysid == sysid), "4", "Order not found")
+        require(order.status in LIVE, "4", "Order is no longer open")
+        self.account.release(order)
+        record = order.row(True)
+        self.exchange.notify(self.identity, "ACK", record)
+        return ("ORDER", id_, *self.order_fields(record))
+
+    def order_fields(self, record):
+        return record if self.extended else record[:12]
+
+    def handle(self, line):
+        fields = line.split("\t")
+        command, *args = fields
+        req_id = args[0] if command != "HELLO" and args and request_id(args[0]) else "0"
+        safe_command = command if re.fullmatch(r"[A-Z]{1,24}", command) else "UNKNOWN"
+        state, session_id = self.state, self.session_id
+        try:
+            require(all(char == "\t" or " " <= char <= "~" for char in line), "1", "Invalid characters")
+            require(command in ARG_COUNTS, "1", "Unknown command")
+            require(len(args) in ARG_COUNTS[command], "1", "Wrong number of fields")
+            require(command == "HELLO" or request_id(args[0]), "1", "Invalid request ID")
+            with self.exchange.transaction(command in MUTATING):
+                responses = self.command(command, args)
+                return responses, tuple(self.exchange.events)
+        except RequestError as error:
+            return [("ERROR", req_id, safe_command, error.code, str(error))], ()
+        except sqlite3.Error:
+            self.state, self.session_id = state, session_id
+            return [("ERROR", req_id, safe_command, "7", "Paper state could not be saved")], ()
+
+
+def write_rows(writer, responses):
+    if responses and not writer.is_closing():
+        if writer.transport.get_write_buffer_size() >= MAX_PUSH_BUFFER:
+            writer.transport.abort()
+            return
+        writer.write("".join("\t".join(response) + "\n" for response in responses).encode("ascii"))
+
+
+async def start_server(port=DEFAULT_PORT, market=None, *, state_path=None, replay=()):
+    exchange = Exchange(Market() if market is None else market, state_path, replay)
+    clients = {}
+
+    async def serve_client(reader, writer):
+        session = Session(exchange)
+        clients[session] = writer
+        try:
+            while True:
+                try:
+                    line = await reader.readuntil(b"\n")
+                except asyncio.IncompleteReadError:
+                    break
+                except asyncio.LimitOverrunError:
+                    writer.write(b"ERROR\t0\tUNKNOWN\t1\tLine too long\n")
+                    await writer.drain()
+                    break
+                text = line[:-1].removesuffix(b"\r").decode("ascii", errors="replace")
+                responses, events = session.handle(text)
+                write_rows(writer, responses)
+                for identity, kind, record in events:
+                    for peer, target in clients.items():
+                        if kind == "DAY":
+                            if peer.extended and peer.state in ("logged_in", "settled"):
+                                write_rows(target, [("DAY", "", *record)])
+                        elif peer.identity == identity and peer.state == "settled":
+                            if kind == "TRADE":
+                                write_rows(target, [(kind, *(record if peer.extended else record[:10]))])
+                            elif kind != "ACK" or peer is not session:
+                                write_rows(target, [("ORDER", "", *peer.order_fields(record))])
+                await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            clients.pop(session, None)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+
+    return await asyncio.start_server(serve_client, HOST, port, limit=MAX_LINE)
+
+
+async def serve(port, market, state_path=None, replay=()):
+    async with await start_server(port, market, state_path=state_path, replay=replay) as server:
+        print(f"Listening on {HOST}:{server.sockets[0].getsockname()[1]}", flush=True)
+        await server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
+    parser.add_argument("--state", help="SQLite state file for one paper server")
+    parser.add_argument("--replay", help="JSONL tick/day events advanced with STEP")
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    try:
+        market = Market.load(args.market) if args.market else Market()
+        replay = load_replay(args.replay, market) if args.replay else ()
+        asyncio.run(serve(args.port, market, args.state, replay))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as error:
+        parser.error(f"Could not start paper simulator: {error}")
+
+
+if __name__ == "__main__":
+    main()

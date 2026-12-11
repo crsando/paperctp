@@ -1,0 +1,19 @@
+{
+  "instruments": {
+    "m2701": {"exchange": "DCE", "product": "m", "tick": 1, "multiplier": 10}
+  },
+  "quotes": {
+    "rb2701": {
+      "bid": 3500, "ask": 3501, "last": 3500, "lower": 3300, "upper": 3700,
+      "bid_volume": 4, "ask_volume": 2, "time": "09:30:00"
+    },
+    "m2701": {
+      "bid": 2900, "ask": 2901, "last": 2900, "lower": 2700, "upper": 3100,
+      "bid_volume": 2, "ask_volume": 2, "time": "09:30:00"
+    }
+  },
+  "positions": [
+    {"symbol": "rb2701", "side": "long", "yesterday": 2},
+    {"symbol": "m2701", "side": "short", "today": 1, "yesterday": 2}
+  ]
+}

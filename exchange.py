@@ -1,0 +1,423 @@
+"""Shared matching, accounting and optional durable state for the paper front."""
+
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import json
+import operator
+import sqlite3
+
+from market import MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
+
+ZERO = Decimal(0)
+QUEUED = ("1", "3")
+LIVE = (*QUEUED, "b")
+LAST_PRICE_TRIGGERS = {"5": operator.gt, "6": operator.ge, "7": operator.lt, "8": operator.le}
+
+
+class RequestError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def require(condition, code, message):
+    if not condition:
+        raise RequestError(code, message)
+
+
+def clock_time():
+    return datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+
+def load_replay(path, market):
+    events = []
+    with open(path, encoding="utf-8") as source:
+        for number, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line, parse_float=Decimal)
+                day = trading_day(row["trading_day"])
+                kind = row["type"]
+                if kind == "DAY":
+                    events.append((kind, day, None, None))
+                elif kind == "TICK":
+                    symbol = row["symbol"]
+                    events.append((kind, day, symbol, parse_quote(symbol, market.instruments[symbol], row)))
+                else:
+                    raise ValueError("Expected DAY or TICK")
+            except (ValueError, TypeError, KeyError) as error:
+                raise ValueError(f"Replay line {number}: {error}") from error
+    return events
+
+
+@dataclass
+class Order:
+    symbol: str
+    exchange: str
+    ref: str
+    sysid: str
+    direction: str
+    offset: str
+    price: str
+    volume: int
+    request: str
+    time: str
+    day: str
+    session: str
+    price_type: str = "2"
+    tif: str = "3"
+    volume_condition: str = "1"
+    traded: int = 0
+    status: str = "3"
+    reserved: list = field(default_factory=list)
+    margin_unit: Decimal = ZERO
+    condition: str = "1"
+    stop_price: str = "0"
+    priority: int = 0
+
+    @property
+    def remaining(self):
+        return self.volume - self.traded
+
+    @property
+    def open_side(self):
+        return "2" if self.direction == "0" else "3"
+
+    def row(self, extended=False):
+        fields = (self.symbol, self.exchange, self.ref, self.sysid, self.direction,
+                  self.offset, self.price, str(self.volume), str(self.traded), self.status,
+                  self.request, self.time)
+        if extended:
+            fields += (self.day, self.session, self.price_type, self.tif, self.volume_condition)
+            if self.condition != "1":
+                fields += (self.condition, self.stop_price)
+        return fields
+
+
+@dataclass
+class Account:
+    cash: Decimal
+    positions: dict
+    orders: dict = field(default_factory=dict)
+    trades: list = field(default_factory=list)
+    commission: Decimal = ZERO
+    close_profit: Decimal = ZERO
+    pre_balance: Decimal = ZERO
+    settlements: list = field(default_factory=list)
+
+    def funds(self, exchange):
+        margin = profit = frozen_margin = frozen_fee = ZERO
+        for (symbol, side, _), position in self.positions.items():
+            if not position.volume or position.basis is None:
+                continue
+            instrument = exchange.instruments[symbol]
+            notional_units = position.volume * instrument.multiplier
+            margin += position.basis * notional_units * instrument.margin_rate
+            mark = exchange.marks.get(symbol, position.basis)
+            profit += (mark - position.basis) * notional_units * (1 if side == "2" else -1)
+        for order in self.orders.values():
+            if order.status in LIVE:
+                instrument = exchange.instruments[order.symbol]
+                frozen_margin += order.margin_unit * order.remaining
+                frozen_fee += self.order_fee(instrument, order)
+        balance = self.cash + profit
+        return (balance, balance - margin - frozen_margin - frozen_fee, margin, frozen_margin,
+                self.commission, self.close_profit, profit, frozen_fee, self.pre_balance)
+
+    @staticmethod
+    def order_fee(instrument, order):
+        if order.offset == "0":
+            return order.remaining * instrument.open_fee
+        return sum(size * instrument.fee(order.offset, key[2]) for key, size in order.reserved)
+
+    def release(self, order, ioc=False):
+        for key, size in order.reserved:
+            self.positions[key].frozen -= size
+        order.reserved.clear()
+        order.status = ("2" if order.traded else "4") if ioc else "5"
+
+    def reserve(self, order):
+        side = "3" if order.direction == "0" else "2"
+        dates = {"3": ("1",), "4": ("2",)}.get(order.offset, ("2", "1"))
+        if order.offset == "1" and order.exchange in SPLIT_EXCHANGES:
+            dates = ("2",)
+        needed = order.volume
+        for date in dates:
+            key = (order.symbol, side, date)
+            position = self.positions.get(key)
+            if position:
+                size = min(needed, position.volume - position.frozen)
+                if size:
+                    order.reserved.append((key, size))
+                    needed -= size
+        require(not needed, "6", "Insufficient available position")
+        for key, size in order.reserved:
+            self.positions[key].frozen += size
+
+    def fill(self, order, instrument, price, size):
+        order.traded += size
+        order.status = "0" if not order.remaining else "1"
+        profit = ZERO
+        if order.offset == "0":
+            position = self.positions.setdefault((order.symbol, order.open_side, "1"), Position())
+            cost = (position.basis if position.basis is not None else price) * position.volume
+            position.volume += size
+            position.basis = (cost + price * size) / position.volume
+            fee = size * instrument.open_fee
+        else:
+            fee = ZERO
+            remaining = []
+            for key, reserved in order.reserved:
+                consumed = min(size, reserved)
+                position = self.positions[key]
+                basis = position.basis if position.basis is not None else price
+                profit += (price - basis) * consumed * instrument.multiplier * (1 if key[1] == "2" else -1)
+                fee += consumed * instrument.fee(order.offset, key[2])
+                position.volume -= consumed
+                position.frozen -= consumed
+                size -= consumed
+                if reserved > consumed:
+                    remaining.append((key, reserved - consumed))
+            order.reserved = remaining
+        self.cash += profit - fee
+        self.close_profit += profit
+        self.commission += fee
+
+
+class Exchange:
+    def __init__(self, market, state_path=None, replay=()):
+        self.market = market
+        self.instruments = market.instruments
+        self.quotes = {symbol: replace(quote) for symbol, quote in market.quotes.items()}
+        self.marks = {symbol: quote.last for symbol, quote in self.quotes.items()}
+        self.accounts = {}
+        first_tick_day = replay[0][1] if replay and replay[0][0] == "TICK" else None
+        self.day = market.day or first_tick_day or datetime.now(timezone.utc).strftime("%Y%m%d")
+        self.initial_day = self.day
+        self.next_session = self.next_system = self.next_trade = self.next_priority = 1
+        self.replay = replay
+        self.cursor = 0
+        self.events = []
+        self.state_path = state_path
+        self.revision = 0
+        self.config = hashlib.sha256(repr((market, replay)).encode()).hexdigest()
+        if state_path is None:
+            self.validate_replay()
+        else:
+            with closing(sqlite3.connect(self.state_path)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS paper_state "
+                           "(id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER, payload TEXT)")
+                saved = db.execute("SELECT revision, payload FROM paper_state").fetchone()
+                if saved is not None:
+                    self.revision, payload = saved
+                    self.restore(payload)
+                self.validate_replay()
+                if saved is None:
+                    db.execute("INSERT INTO paper_state VALUES (1, 0, ?)", (self.snapshot(),))
+
+    def validate_replay(self):
+        day = self.initial_day
+        for index, (kind, event_day, _, _) in enumerate(self.replay, 1):
+            if kind == "DAY" and event_day > day:
+                day = event_day
+            elif kind != "TICK" or event_day != day:
+                raise ValueError(f"Replay event {index} has invalid trading day {event_day} (active {day})")
+
+    def account(self, identity):
+        if identity not in self.accounts:
+            positions = {}
+            for (symbol, side, date), seed in self.market.positions.items():
+                if seed.volume:
+                    date = date if self.day == self.initial_day else "2"
+                    key = (symbol, side, date)
+                    basis = seed.basis if seed.basis is not None else self.marks.get(symbol)
+                    self.merge(positions.setdefault(key, Position()), seed.volume, basis)
+            cash = self.market.starting_cash
+            self.accounts[identity] = Account(cash, positions, pre_balance=cash)
+        return self.accounts[identity]
+
+    @staticmethod
+    def merge(position, size, basis):
+        if not position.volume or position.basis is None:
+            position.basis = basis
+        elif basis is not None:
+            position.basis = (position.basis * position.volume + basis * size) / (position.volume + size)
+        position.volume += size
+
+    def notify(self, identity, kind, record):
+        self.events.append((identity, kind, record))
+
+    def match(self, symbol):
+        quote = self.quotes.get(symbol)
+        if quote is None:
+            return
+        instrument = self.instruments[symbol]
+        self.activate_conditions(symbol, quote.last)
+        for direction, opposite, volume_field in (("0", quote.ask, "ask_volume"),
+                                                  ("1", quote.bid, "bid_volume")):
+            candidates = []
+            for identity, account in self.accounts.items():
+                for order in account.orders.values():
+                    if order.symbol != symbol or order.direction != direction or order.status not in QUEUED:
+                        continue
+                    limit = {"1": opposite, "4": quote.last}.get(order.price_type, Decimal(order.price))
+                    crosses = limit >= opposite if direction == "0" else limit <= opposite
+                    if crosses and quote.lower <= limit <= quote.upper:
+                        priority = -limit if direction == "0" else limit
+                        candidates.append((order.price_type != "1", priority, order.priority, identity, order))
+            for _, _, _, identity, order in sorted(candidates):
+                depth = getattr(quote, volume_field)
+                size = min(order.remaining, depth)
+                if not size:
+                    break
+                if order.volume_condition == "3" and size < order.remaining:
+                    continue
+                account = self.accounts[identity]
+                if order.offset == "0":
+                    held = sum(account.positions.get((symbol, order.open_side, date), Position()).volume
+                               for date in ("1", "2"))
+                    margin = opposite * instrument.multiplier * instrument.margin_rate
+                    sign = 1 if direction == "0" else -1
+                    variation = (quote.last - opposite) * instrument.multiplier * sign
+                    available = account.funds(self)[1]
+                    if held + size > MAX_INT or available + (order.margin_unit - margin + variation) * size < 0:
+                        account.release(order, ioc=order.tif == "1")
+                        self.notify(identity, "ORDER", order.row(True))
+                        continue
+                setattr(quote, volume_field, depth - size)
+                account.fill(order, instrument, opposite, size)
+                trade = (symbol, order.exchange, order.ref, order.sysid, str(self.next_trade), direction,
+                         order.offset, format(opposite, "f"), str(size), quote.time, self.day)
+                self.next_trade += 1
+                account.trades.append(trade)
+                self.notify(identity, "TRADE", trade)
+                self.notify(identity, "ORDER", order.row(True))
+
+    def queue_order(self, order):
+        order.priority = self.next_priority
+        self.next_priority += 1
+        order.status = "3"
+
+    def activate_conditions(self, symbol, last):
+        triggered = []
+        for identity, account in self.accounts.items():
+            for order in account.orders.values():
+                if (order.symbol == symbol and order.status == "b"
+                        and LAST_PRICE_TRIGGERS[order.condition](last, Decimal(order.stop_price))):
+                    triggered.append((int(order.sysid), identity, order))
+        for _, identity, order in sorted(triggered):
+            self.queue_order(order)
+            self.notify(identity, "ORDER", order.row(True))
+
+    def tick(self, day, symbol, quote):
+        require(day == self.day, "1", "Tick trading day does not match active trading day")
+        self.quotes[symbol] = replace(quote)
+        self.marks[symbol] = quote.last
+        for account in self.accounts.values():
+            for (name, _, _), position in account.positions.items():
+                if name == symbol and position.volume and position.basis is None:
+                    position.basis = quote.last
+        self.match(symbol)
+
+    def roll(self, day):
+        require(day > self.day, "1", "Trading day must move forward")
+        for identity, account in self.accounts.items():
+            for order in account.orders.values():
+                if order.status in LIVE:
+                    account.release(order)
+                    self.notify(identity, "ORDER", order.row(True))
+            funds = account.funds(self)
+            variation = funds[6] if self.market.mark_on_roll else ZERO
+            account.settlements.append((self.day, *funds, variation))
+            account.pre_balance = funds[0]
+            account.cash += variation
+            positions = {}
+            for (symbol, side, _), position in account.positions.items():
+                if position.volume:
+                    basis = position.basis
+                    if self.market.mark_on_roll:
+                        basis = self.marks.get(symbol, basis)
+                    self.merge(positions.setdefault((symbol, side, "2"), Position()), position.volume, basis)
+            account.positions = positions
+            account.commission = account.close_profit = ZERO
+        self.day = day
+        self.quotes.clear()
+
+    def step(self):
+        if self.cursor == len(self.replay):
+            return False
+        kind, day, symbol, quote = self.replay[self.cursor]
+        if kind == "DAY":
+            self.roll(day)
+        else:
+            self.tick(day, symbol, quote)
+        self.cursor += 1
+        return True
+
+    @contextmanager
+    def transaction(self, mutating):
+        self.events.clear()
+        before = self.snapshot() if mutating and self.state_path is not None else None
+        try:
+            yield
+            if before is not None:
+                self.persist()
+        except Exception:
+            self.events.clear()
+            if before is not None:
+                self.restore(before)
+            raise
+
+    def snapshot(self):
+        accounts = []
+        for identity, account in self.accounts.items():
+            accounts.append((identity, account.cash, account.commission, account.close_profit,
+                             account.pre_balance, [(key, asdict(pos)) for key, pos in account.positions.items()],
+                             [asdict(order) for order in account.orders.values()], account.trades,
+                             account.settlements))
+        return json.dumps({"version": 1, "config": self.config, "day": self.day,
+                           "initial_day": self.initial_day, "cursor": self.cursor,
+                           "ids": [self.next_session, self.next_system, self.next_trade, self.next_priority],
+                           "quotes": {symbol: asdict(quote) for symbol, quote in self.quotes.items()},
+                           "marks": self.marks, "accounts": accounts}, default=lambda value: format(value, "f"))
+
+    def restore(self, payload):
+        state = json.loads(payload)
+        if state["version"] != 1 or state["config"] != self.config:
+            raise ValueError("State file requires the original market and replay configuration")
+        self.day, self.initial_day, self.cursor = state["day"], state["initial_day"], state["cursor"]
+        self.next_session, self.next_system, self.next_trade, self.next_priority = state["ids"]
+        self.quotes = {symbol: parse_quote(symbol, self.instruments[symbol], row)
+                       for symbol, row in state["quotes"].items()}
+        self.marks = {symbol: Decimal(price) for symbol, price in state["marks"].items()}
+        self.accounts = {}
+        for identity, cash, fee, profit, pre_balance, positions, orders, trades, settlements in state["accounts"]:
+            account = Account(Decimal(cash), {}, commission=Decimal(fee), close_profit=Decimal(profit),
+                              pre_balance=Decimal(pre_balance))
+            for key, row in positions:
+                if row["basis"] is not None:
+                    row["basis"] = Decimal(row["basis"])
+                account.positions[tuple(key)] = Position(**row)
+            for row in orders:
+                row["margin_unit"] = Decimal(row["margin_unit"])
+                row["reserved"] = [(tuple(key), size) for key, size in row["reserved"]]
+                account.orders[int(row["ref"])] = Order(**row)
+            account.trades = [tuple(trade) for trade in trades]
+            account.settlements = [(day, *(Decimal(amount) for amount in amounts))
+                                   for day, *amounts in settlements]
+            self.accounts[tuple(identity)] = account
+
+    def persist(self):
+        if self.state_path is None:
+            return
+        with closing(sqlite3.connect(self.state_path)) as db, db:
+            updated = db.execute("UPDATE paper_state SET revision=revision+1, payload=? "
+                                 "WHERE id=1 AND revision=?", (self.snapshot(), self.revision))
+            if updated.rowcount != 1:
+                raise sqlite3.OperationalError("Paper state changed in another server")
+        self.revision += 1

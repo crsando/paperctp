@@ -1,0 +1,156 @@
+"""Load explicit local contract, quote and starting-position fixtures."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+import json
+import re
+
+MAX_INT = 2**31 - 1
+PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,8})?")
+SYMBOL = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+SPLIT_EXCHANGES = {"SHFE", "INE"}
+
+
+def positive_price(value):
+    text = format(value, "f") if isinstance(value, Decimal) else str(value)
+    if not PRICE.fullmatch(text) or Decimal(text) <= 0:
+        raise ValueError(f"Invalid price: {value}")
+    return Decimal(text)
+
+
+def quantity(value, minimum=0):
+    if type(value) is not int or not minimum <= value <= MAX_INT:
+        raise ValueError(f"Invalid quantity: {value}")
+    return value
+
+
+def trading_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{8}", value):
+        raise ValueError("Trading day must be YYYYMMDD")
+    date(int(value[:4]), int(value[4:6]), int(value[6:]))
+    return value
+
+
+def nonnegative(value):
+    text = format(value, "f") if isinstance(value, Decimal) else str(value)
+    if not PRICE.fullmatch(text):
+        raise ValueError(f"Invalid amount: {value}")
+    return Decimal(text)
+
+
+@dataclass(frozen=True)
+class Instrument:
+    exchange: str
+    product: str
+    tick: Decimal
+    multiplier: int
+    margin_rate: Decimal = Decimal("0.1")
+    open_fee: Decimal = Decimal(0)
+    close_fee: Decimal = Decimal(0)
+    close_today_fee: Decimal | None = None
+
+    def fee(self, offset, date=None):
+        if offset == "0":
+            return self.open_fee
+        if date == "1" and self.close_today_fee is not None:
+            return self.close_today_fee
+        return self.close_fee
+
+
+DEFAULT_INSTRUMENTS = {
+    "rb2701": Instrument("SHFE", "rb", Decimal(1), 10),
+    "cu2701": Instrument("SHFE", "cu", Decimal(10), 5),
+    "IF2701": Instrument("CFFEX", "IF", Decimal("0.2"), 300),
+    "IH2701": Instrument("CFFEX", "IH", Decimal("0.2"), 300),
+    "IC2701": Instrument("CFFEX", "IC", Decimal("0.2"), 200),
+    "IM2701": Instrument("CFFEX", "IM", Decimal("0.2"), 200),
+}
+
+
+@dataclass
+class Quote:
+    bid: Decimal
+    ask: Decimal
+    last: Decimal
+    lower: Decimal
+    upper: Decimal
+    bid_volume: int
+    ask_volume: int
+    time: str
+
+
+def parse_quote(symbol, instrument, row):
+    prices = [positive_price(row[key]) for key in ("bid", "ask", "last", "lower", "upper")]
+    bid, ask, last, lower, upper = prices
+    time = row["time"]
+    if (not (lower <= bid <= ask <= upper and lower <= last <= upper)
+            or any(price % instrument.tick for price in prices)
+            or not isinstance(time, str)
+            or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", time)):
+        raise ValueError(f"Invalid quote: {symbol}")
+    return Quote(*prices, quantity(row["bid_volume"]), quantity(row["ask_volume"]), time)
+
+
+@dataclass
+class Position:
+    volume: int = 0
+    frozen: int = 0
+    basis: Decimal | None = None
+
+
+@dataclass
+class Market:
+    instruments: dict = field(default_factory=DEFAULT_INSTRUMENTS.copy)
+    quotes: dict = field(default_factory=dict)
+    positions: dict = field(default_factory=dict)
+    day: str | None = None
+    starting_cash: Decimal = Decimal("1000000.00")
+    mark_on_roll: bool = True
+
+    @classmethod
+    def load(cls, path):
+        with open(path, encoding="utf-8") as source:
+            data = json.load(source, parse_float=Decimal)
+        market = cls()
+        if "trading_day" in data:
+            market.day = trading_day(data["trading_day"])
+        accounting = data.get("accounting", {})
+        market.starting_cash = nonnegative(accounting.get("starting_cash", market.starting_cash))
+        market.mark_on_roll = accounting.get("mark_on_roll", True)
+        if type(market.mark_on_roll) is not bool:
+            raise ValueError("mark_on_roll must be a boolean")
+        for symbol, row in data.get("instruments", {}).items():
+            exchange, product = row["exchange"], row["product"]
+            if (not SYMBOL.fullmatch(symbol) or not re.fullmatch(r"[A-Z0-9]{1,8}", exchange)
+                    or not SYMBOL.fullmatch(product)):
+                raise ValueError(f"Invalid instrument: {symbol}")
+            market.instruments[symbol] = Instrument(
+                exchange, product, positive_price(row["tick"]), quantity(row["multiplier"], 1),
+                nonnegative(row.get("margin_rate", "0.1")), nonnegative(row.get("open_fee", 0)),
+                nonnegative(row.get("close_fee", 0)),
+                nonnegative(row["close_today_fee"]) if "close_today_fee" in row else None)
+            if market.instruments[symbol].margin_rate > 1:
+                raise ValueError(f"Invalid margin rate: {symbol}")
+        for symbol, row in data.get("quotes", {}).items():
+            market.quotes[symbol] = parse_quote(symbol, market.instruments[symbol], row)
+        for row in data.get("positions", []):
+            symbol, side = row["symbol"], row["side"]
+            if symbol not in market.instruments:
+                raise ValueError(f"Unknown position instrument: {symbol}")
+            if side not in ("long", "short"):
+                raise ValueError(f"Invalid position side: {side}")
+            direction = "2" if side == "long" else "3"
+            today = quantity(row.get("today", 0))
+            yesterday = quantity(row.get("yesterday", 0))
+            quantity(today + yesterday)
+            for date, size in (("1", today), ("2", yesterday)):
+                key = (symbol, direction, date)
+                if key in market.positions:
+                    raise ValueError(f"Duplicate starting position: {symbol} {side}")
+                quote = market.quotes.get(symbol)
+                basis = (positive_price(row["price"]) if "price" in row else quote.last if quote else None)
+                market.positions[key] = Position(size, basis=basis)
+        return market
