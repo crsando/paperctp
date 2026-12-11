@@ -59,7 +59,7 @@ async def check(libdir, trader):
                       dict(type="TICK", trading_day=next_day, symbol="rb2701", bid=3500, ask=3501,
                            last=3500, lower=3300, upper=3700, bid_volume=4, ask_volume=2, time="09:30:00")))
         replay_path.write_text("\n".join(map(json.dumps, ticks)), encoding="ascii")
-        async with await start_server(0, market, state_path=work / "paper.sqlite",
+        async with await start_server(0, market, host="127.0.0.1", state_path=work / "paper.sqlite",
                                       replay=load_replay(replay_path, market)) as server:
             port = server.sockets[0].getsockname()[1]
             profile.write_text(f'''return {{ trader = {{ paper = {{

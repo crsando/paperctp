@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a loopback-only paper trading simulator with a tab-separated protocol."""
+"""Run a paper trading simulator with a tab-separated protocol."""
 
 import argparse
 import asyncio
@@ -16,7 +16,8 @@ from .exchange import (
 from .log import configure_logging
 from .market import MAX_INT, PRICE, SPLIT_EXCHANGES, Market, Position, parse_quote, trading_day
 
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
+DEFAULT_HOST = HOST
 DEFAULT_PORT = 18614
 MAX_LINE = 4096
 MAX_PUSH_BUFFER = 1024 * 1024
@@ -378,7 +379,7 @@ def write_rows(writer, responses, peer="unknown"):
         writer.write("".join("\t".join(response) + "\n" for response in responses).encode("ascii"))
 
 
-async def start_server(port=DEFAULT_PORT, market=None, *, state_path=None, replay=()):
+async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None, replay=()):
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
     started_at = time.monotonic()
@@ -428,14 +429,14 @@ async def start_server(port=DEFAULT_PORT, market=None, *, state_path=None, repla
                 pass
 
     try:
-        server = await asyncio.start_server(serve_client, HOST, port, limit=MAX_LINE)
+        server = await asyncio.start_server(serve_client, host, port, limit=MAX_LINE)
     except Exception:
         exchange.close()
         raise
     return PaperServer(server, exchange, clients)
 
 
-async def serve(port, market, state_path=None, replay=()):
+async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST):
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     stop_reason = []
@@ -454,10 +455,10 @@ async def serve(port, market, state_path=None, replay=()):
             pass
 
     try:
-        async with await start_server(port, market, state_path=state_path, replay=replay) as server:
-            bound_port = server.sockets[0].getsockname()[1]
+        async with await start_server(port, market, host=host, state_path=state_path, replay=replay) as server:
+            bound_host, bound_port = server.sockets[0].getsockname()[:2]
             logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d",
-                        HOST, bound_port, server.exchange.day,
+                        bound_host, bound_port, server.exchange.day,
                         state_path or "memory", len(server.exchange.replay))
             await stop_event.wait()
             logger.info("shutdown signal=%s", stop_reason[0] if stop_reason else "stop")
@@ -469,6 +470,7 @@ async def serve(port, market, state_path=None, replay=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
     parser.add_argument("--state", help="SQLite state file for one paper server")
@@ -484,7 +486,7 @@ def main():
         configure_logging(args.log_level, args.log_format)
         market = Market.load(args.market) if args.market else Market()
         replay = load_replay(args.replay, market) if args.replay else ()
-        asyncio.run(serve(args.port, market, args.state, replay))
+        asyncio.run(serve(args.port, market, args.state, replay, host=args.host))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as error:

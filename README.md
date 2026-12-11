@@ -1,6 +1,6 @@
 # paperctp
 
-`paperctp` 为 `ctp.luajit` 提供按 CTP 版本号 ABI 兼容的本地模拟交易前置，主要用于交易下单、撤单、查询、资金/持仓与日结测试。模拟库使用本项目的 TCP 协议，仅连接 IPv4 回环地址。
+`paperctp` 为 `ctp.luajit` 提供按 CTP 版本号 ABI 兼容的模拟交易前置，主要用于交易下单、撤单、查询、资金/持仓与日结测试。模拟库使用本项目的 TCP 协议，支持连接本机或局域网内的 `tcp://<host>:<port>`。
 
 `ctp.luajit` 通过 `dlopen` 按 `ctp_ver` 动态加载对应的 Trader 库，无需复制运行时目录。把模拟库安装到 `<CTPC_LIBDIR>/providers/paperctp/`（或通过 `CTPC_PROVIDER_PAPERCTP` / `CTPC_PROVIDER_DIR` 指定）后，只需在账号配置或 `new_trader(server)` 中填写 `ctp_ver = "paperctp-6.7.13"`（Linux 为 `"paperctp-6.7.10"`，或简写 `"paperctp"`）即可与实盘账号并存切换。
 
@@ -19,7 +19,7 @@ Makefile           统一构建、安装与测试入口
 
 ## 快速启动（uv）
 
-项目由 `uv` 管理 Python 运行环境（零第三方运行时依赖），本地服务默认绑定 `127.0.0.1:18614`：
+项目由 `uv` 管理 Python 运行环境（零第三方运行时依赖），服务端默认监听 `0.0.0.0:18614`（可用 `--host` / `--port` 指定）：
 
 ```sh
 uv sync
@@ -40,7 +40,7 @@ uv run paperctp --market fixtures/demo_market.json
 | `ReqQryOrder` / `ReqQryTrade` | `query_order([symbol])` / `query_trade([symbol])` | 返回当前交易日委托/成交，支持合约、交易所、编号与时间段过滤 |
 | `ReqQryTradingAccount` | `query_account()` | 权益、可用资金、占用和冻结保证金、当日手续费、平仓盈亏和浮动盈亏 |
 
-模拟配置使用 `tcp://127.0.0.1:18614`，`broker` 可用 `9999`，账号和终端认证字段使用模拟值。认证、登录和结算确认使用本地流程。多行查询使用 CTP 的最后一行标记结束，空结果使用空字段回调。服务端和模拟 Trader 使用同一版内部协议，更新时一起替换。
+模拟配置使用 `tcp://<host>:18614`（例如 `tcp://127.0.0.1:18614` 或局域网服务器 `tcp://192.168.5.10:18614`），`broker` 可用 `9999`，账号和终端认证字段使用模拟值。认证、登录和结算确认使用本地流程。多行查询使用 CTP 的最后一行标记结束，空结果使用空字段回调。服务端和模拟 Trader 使用同一版内部协议，更新时一起替换。
 
 ### 快照与撮合规则
 
@@ -67,14 +67,14 @@ STEP <id>
 - `--replay ticks.jsonl` 从文件加载事件。每次 `STEP` 处理一条，返回游标、当前交易日和 `OK` 或 `EOF`。可在每次推进之间报单、撤单、查询。以 `TICK` 开始且未配置 `trading_day` 时，首个 tick 决定初始交易日。其他情况下使用 `--market` 的 `trading_day`，缺省时使用启动时的 UTC 日期。
 - `DAY` 或回放中的 `DAY` 事件将交易日推进到更大的有效日期：撤销尚未完成的 GFD，先释放冻结再归档结算数据，合并今昨仓为昨仓，清空当日委托/成交表（`MaxOrderRef` 按日归零，与真实 CTP 当日查询语义一致），并清除可成交的旧盘口。旧最新价继续作为盯市参考，直到新 tick 到达。
 
-内置控制与监控 CLI `paperctp-ctl`：
+内置控制与监控 CLI `paperctp-ctl`（默认连接 `127.0.0.1:18614`，可用 `--host` / `--port` 指定远端服务器）：
 
 ```sh
-uv run paperctp-ctl ping                 # 存活探针（HELLO -> OK）
-uv run paperctp-ctl status               # 输出 key=value 运行指标
-uv run paperctp-ctl status --json        # 输出 JSON 指标，便于脚本/监控采集
-uv run paperctp-ctl day 20270105         # 推进交易日
-uv run paperctp-ctl step                 # 推进一条回放事件
+uv run paperctp-ctl ping                            # 存活探针（HELLO -> OK）
+uv run paperctp-ctl --host 192.168.5.10 status      # 输出 key=value 运行指标
+uv run paperctp-ctl status --json                   # 输出 JSON 指标，便于脚本/监控采集
+uv run paperctp-ctl day 20270105                    # 推进交易日
+uv run paperctp-ctl step                            # 推进一条回放事件
 ```
 
 ### 账户、资金和日结
@@ -121,10 +121,10 @@ journalctl --user -u paperctp -p warning
 ~/.local/bin/uv run --project ~/src/paperctp --no-sync paperctp-ctl status --json
 ```
 
-如需从其他开发机访问服务器上的模拟盘，请保持服务端仅监听 `127.0.0.1` 并通过 SSH 本地转发连接：
+其他局域网机器可直接连接该服务器的 `tcp://<服务器IP>:18614`（例如 `tcp://192.168.5.10:18614`），监控 CLI 也可直接查询：
 
 ```sh
-ssh -N -L 18614:127.0.0.1:18614 thinklab
+uv run paperctp-ctl --host 192.168.5.10 status --json
 ```
 
 ## 构建、安装与测试

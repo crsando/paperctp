@@ -10,16 +10,17 @@ import unittest
 
 from paperctp.exchange import load_replay
 from paperctp.market import Market, parse_quote
-from paperctp.server import HOST, MAX_LINE, start_server
+from paperctp.server import MAX_LINE, start_server
 
 ROOT = Path(__file__).resolve().parent.parent
+LOOPBACK = "127.0.0.1"
 
 
 class PaperServerCase(unittest.IsolatedAsyncioTestCase):
     market = None
 
     async def asyncSetUp(self):
-        self.server = await start_server(0, self.market)
+        self.server = await start_server(0, self.market, host=LOOPBACK)
         self.addAsyncCleanup(self.stop_server)
         self.reader, self.writer = await self.connect()
 
@@ -29,7 +30,7 @@ class PaperServerCase(unittest.IsolatedAsyncioTestCase):
 
     async def connect(self):
         host, port = self.server.sockets[0].getsockname()
-        self.assertEqual(host, HOST)
+        self.assertEqual(host, LOOPBACK)
         reader, writer = await asyncio.open_connection(host, port)
         self.addAsyncCleanup(self.close_client, writer)
         return reader, writer
@@ -401,7 +402,7 @@ class ReplayAccountingTest(PaperServerCase):
             events = load_replay(replay_path, self.market)
             await self.close_client(self.writer)
             await self.stop_server()
-            self.server = await start_server(0, self.market, state_path=path, replay=events)
+            self.server = await start_server(0, self.market, host=LOOPBACK, state_path=path, replay=events)
             self.reader, self.writer = await self.connect()
             session = await self.login()
             open_order = await self.order(1, 100, 1)
@@ -411,7 +412,7 @@ class ReplayAccountingTest(PaperServerCase):
             await self.funds(998, 893, 100, 0, 2, 0, 0, 5, 1000)
             await self.close_client(self.writer)
             await self.stop_server()
-            self.server = await start_server(0, self.market, state_path=path, replay=events)
+            self.server = await start_server(0, self.market, host=LOOPBACK, state_path=path, replay=events)
             self.reader, self.writer = await self.connect()
             self.assertNotEqual(await self.login(max_ref="2"), session)
             self.assertEqual(len(self.server.exchange.active_orders[self.symbol]), 1)
@@ -426,7 +427,7 @@ class ReplayAccountingTest(PaperServerCase):
             self.assertEqual(await self.receive(), ["DAY", "", self.next_day])
             await self.close_client(self.writer)
             await self.stop_server()
-            self.server = await start_server(0, self.market, state_path=path, replay=events)
+            self.server = await start_server(0, self.market, host=LOOPBACK, state_path=path, replay=events)
             self.reader, self.writer = await self.connect()
             await self.login(max_ref="0")
             self.assertEqual(await self.request("STEP", "53"), ["STEP", "53", "3", self.next_day, "EOF"])
@@ -442,11 +443,11 @@ class ReplayAccountingTest(PaperServerCase):
             path = Path(directory) / "paper.sqlite"
             await self.close_client(self.writer)
             await self.stop_server()
-            self.server = await start_server(0, self.market, state_path=path)
+            self.server = await start_server(0, self.market, host=LOOPBACK, state_path=path)
             self.reader, self.writer = await self.connect()
             await self.login()
             # Simulate another server bumping revision on disk.
-            other = await start_server(0, self.market, state_path=path)
+            other = await start_server(0, self.market, host=LOOPBACK, state_path=path)
             try:
                 other_conn = await asyncio.open_connection(*other.sockets[0].getsockname())
                 try:

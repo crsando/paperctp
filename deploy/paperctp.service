@@ -1,5 +1,5 @@
 [Unit]
-Description=paperctp loopback paper trading simulator
+Description=paperctp paper trading simulator
 After=network.target
 
 [Service]
@@ -9,6 +9,7 @@ Environment=PAPERCTP_LOG_LEVEL=info
 Environment=PAPERCTP_LOG_FORMAT=journal
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/paperctp
 ExecStart=%h/.local/bin/uv run --no-sync paperctp \
+    --host 0.0.0.0 \
     --port 18614 \
     --market %h/src/paperctp/fixtures/demo_market.json \
     --state %h/.local/share/paperctp/paper.sqlite

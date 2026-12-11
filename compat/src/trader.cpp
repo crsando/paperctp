@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -52,6 +53,7 @@ struct State {
     bool finished = false;
     bool connected = false;
     std::thread::id worker_id;
+    std::string host;
     int port = 0;
     std::deque<std::string> outgoing;
     std::unordered_map<int, Pending> pending;
@@ -487,11 +489,21 @@ bool response(State &state, const Fields &f) {
 
 class Socket {
 public:
-    Socket() : fd(socket(AF_INET, SOCK_STREAM, 0)) {}
-    ~Socket() { if (fd >= 0) close(fd); }
+    Socket() = default;
+    explicit Socket(int descriptor) : fd(descriptor) {}
+    ~Socket() { reset(); }
     Socket(const Socket &) = delete;
     Socket &operator=(const Socket &) = delete;
-    const int fd;
+    void reset(int descriptor = -1) {
+        if (fd >= 0) close(fd);
+        fd = descriptor;
+    }
+    int fd = -1;
+};
+
+struct AddrInfo {
+    addrinfo *list = nullptr;
+    ~AddrInfo() { if (list) freeaddrinfo(list); }
 };
 
 bool temporary_error() {
@@ -499,29 +511,53 @@ bool temporary_error() {
 }
 
 void session(State &state) {
-    if (state.port == 0) {
+    std::string host;
+    int port = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        host = state.host;
+        port = state.port;
+    }
+    if (host.empty() || port == 0) {
         return;
     }
-    Socket socket;
-    const int fd = socket.fd;
-    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    AddrInfo resolved;
+    const std::string port_text = std::to_string(port);
+    if (getaddrinfo(host.c_str(), port_text.c_str(), &hints, &resolved.list) != 0) {
         return;
     }
+    Socket sock;
+    bool connecting = false;
 #ifdef SO_NOSIGPIPE
-    const int enabled = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0) {
-        return;
-    }
     constexpr int send_flags = 0;
 #else
     constexpr int send_flags = MSG_NOSIGNAL;
 #endif
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<unsigned short>(state.port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bool connecting = connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0;
-    if (connecting && errno != EINPROGRESS && errno != EINTR) {
+    for (const addrinfo *ai = resolved.list; ai != nullptr; ai = ai->ai_next) {
+        Socket candidate(socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        if (candidate.fd < 0 || fcntl(candidate.fd, F_SETFL, O_NONBLOCK) < 0 ||
+            fcntl(candidate.fd, F_SETFD, FD_CLOEXEC) < 0) {
+            continue;
+        }
+#ifdef SO_NOSIGPIPE
+        const int enabled = 1;
+        if (setsockopt(candidate.fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0) {
+            continue;
+        }
+#endif
+        const int rc = connect(candidate.fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0 || errno == EINPROGRESS || errno == EINTR) {
+            connecting = rc < 0;
+            sock.reset(candidate.fd);
+            candidate.fd = -1;
+            break;
+        }
+    }
+    const int fd = sock.fd;
+    if (fd < 0) {
         return;
     }
     const auto handshake_deadline = Clock::now() + std::chrono::seconds(5);
@@ -645,15 +681,39 @@ void run(const std::shared_ptr<State> &state) {
 class Trader final : public TraderApiAuto {
 public:
     void RegisterFront(char *address) override {
-        constexpr std::string_view prefix = "tcp://127.0.0.1:";
+        constexpr std::string_view prefix = "tcp://";
         const std::string_view text = address ? address : "";
-        const auto port_text = text.substr(std::min(prefix.size(), text.size()));
+        std::string_view host;
+        std::string_view port_text;
+        bool parsed = false;
+        if (text.size() > prefix.size() && text.substr(0, prefix.size()) == prefix) {
+            const auto endpoint = text.substr(prefix.size());
+            if (!endpoint.empty() && endpoint.front() == '[') {
+                const auto close = endpoint.find(']');
+                if (close != std::string_view::npos && close + 2 <= endpoint.size() && endpoint[close + 1] == ':') {
+                    host = endpoint.substr(1, close - 1);
+                    port_text = endpoint.substr(close + 2);
+                    parsed = true;
+                }
+            } else {
+                const auto colon = endpoint.rfind(':');
+                if (colon != std::string_view::npos) {
+                    host = endpoint.substr(0, colon);
+                    port_text = endpoint.substr(colon + 1);
+                    parsed = true;
+                }
+            }
+        }
         int port = 0;
-        const bool valid = text.substr(0, prefix.size()) == prefix && !port_text.empty() &&
-            port_text.size() <= 5 && port_text.find_first_not_of("0123456789") == std::string_view::npos &&
+        const bool valid_host = !host.empty() && std::all_of(host.begin(), host.end(), [](unsigned char c) {
+            return c > 32 && c < 127 && c != '/';
+        });
+        const bool valid = parsed && valid_host && !port_text.empty() && port_text.size() <= 5 &&
+            port_text.find_first_not_of("0123456789") == std::string_view::npos &&
             integer(port_text, port) && port > 0 && port <= 65535;
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (!state_->started) {
+            state_->host = valid ? std::string(host) : std::string{};
             state_->port = valid ? port : 0;
         }
     }

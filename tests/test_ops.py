@@ -18,14 +18,15 @@ from paperctp.ctl import ping, query_status, send_day, send_step
 from paperctp.exchange import load_replay
 from paperctp.log import PaperFormatter, configure_logging, stderr_is_journal
 from paperctp.market import Market
-from paperctp.server import HOST, start_server
+from paperctp.server import DEFAULT_HOST, start_server
 
 ROOT = Path(__file__).resolve().parent.parent
+LOOPBACK = "127.0.0.1"
 
 
 def _free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((HOST, 0))
+        sock.bind((LOOPBACK, 0))
         return sock.getsockname()[1]
 
 
@@ -83,11 +84,11 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
             replay_path = Path(directory) / "ticks.jsonl"
             replay_path.write_text(json.dumps({"type": "DAY", "trading_day": "20270105"}) + "\n", encoding="ascii")
             replay = load_replay(replay_path, market)
-            async with await start_server(0, market, state_path=Path(directory) / "paper.sqlite",
+            async with await start_server(0, market, host=LOOPBACK, state_path=Path(directory) / "paper.sqlite",
                                           replay=replay) as server:
                 port = server.sockets[0].getsockname()[1]
                 # STATUS before HELLO must fail with state error.
-                reader, writer = await asyncio.open_connection(HOST, port)
+                reader, writer = await asyncio.open_connection(LOOPBACK, port)
                 try:
                     writer.write(b"STATUS\t1\n")
                     await writer.drain()
@@ -161,12 +162,12 @@ class GracefulShutdownTest(unittest.TestCase):
                     raise AssertionError("Timed out waiting for paperctp server to listen")
 
                 # Keep an idle client open to verify wait_closed() does not hang on Python 3.12+/3.14.
-                idle_sock = socket.create_connection((HOST, port), timeout=2.0)
+                idle_sock = socket.create_connection((LOOPBACK, port), timeout=2.0)
                 idle_sock.sendall(b"HELLO\t2\n")
                 self.assertEqual(idle_sock.recv(16), b"OK\n")
 
                 ctl = subprocess.run(
-                    [sys.executable, "-m", "paperctp.ctl", "--port", str(port), "status", "--json"],
+                    [sys.executable, "-m", "paperctp.ctl", "--host", LOOPBACK, "--port", str(port), "status", "--json"],
                     cwd=ROOT, capture_output=True, text=True, check=True, timeout=5,
                 )
                 payload = json.loads(ctl.stdout)
@@ -177,7 +178,7 @@ class GracefulShutdownTest(unittest.TestCase):
                 stdout, stderr = proc.communicate(timeout=5)
                 self.assertEqual(proc.returncode, 0, stderr)
                 self.assertEqual(stdout, "")
-                self.assertIn("<6>listening ", stderr)
+                self.assertIn(f"<6>listening host={DEFAULT_HOST} ", stderr)
                 self.assertIn("<6>shutdown signal=SIGTERM", stderr)
                 self.assertIn("<6>stopped", stderr)
                 self.assertTrue(state_path.is_file())

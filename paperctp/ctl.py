@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Control and monitoring CLI for a local paperctp server."""
+"""Control and monitoring CLI for a paperctp server."""
 
 import argparse
 import json
 import socket
 import sys
 
-from .server import DEFAULT_PORT, HOST
+from .server import DEFAULT_PORT
+
+DEFAULT_CTL_HOST = "127.0.0.1"
 
 STATUS_FIELDS = (
     "trading_day",
@@ -23,8 +25,8 @@ STATUS_FIELDS = (
 )
 
 
-def _roundtrip(port, commands, timeout=3.0):
-    with socket.create_connection((HOST, port), timeout=timeout) as sock:
+def _roundtrip(port, commands, *, host=DEFAULT_CTL_HOST, timeout=3.0):
+    with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         stream = sock.makefile("rwb", buffering=0)
         payload = "".join("\t".join(cmd) + "\n" for cmd in commands).encode("ascii")
@@ -38,15 +40,15 @@ def _roundtrip(port, commands, timeout=3.0):
         return replies
 
 
-def ping(port=DEFAULT_PORT, timeout=3.0):
-    (hello,) = _roundtrip(port, [("HELLO", "2")], timeout=timeout)
+def ping(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
+    (hello,) = _roundtrip(port, [("HELLO", "2")], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     return True
 
 
-def query_status(port=DEFAULT_PORT, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STATUS", "1")], timeout=timeout)
+def query_status(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
+    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STATUS", "1")], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     if reply[0] == "ERROR":
@@ -60,8 +62,8 @@ def query_status(port=DEFAULT_PORT, timeout=3.0):
     return data
 
 
-def send_day(day, port=DEFAULT_PORT, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("DAY", "1", day)], timeout=timeout)
+def send_day(day, port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
+    hello, reply = _roundtrip(port, [("HELLO", "2"), ("DAY", "1", day)], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     if reply[0] == "ERROR":
@@ -71,8 +73,8 @@ def send_day(day, port=DEFAULT_PORT, timeout=3.0):
     return day
 
 
-def send_step(port=DEFAULT_PORT, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STEP", "1")], timeout=timeout)
+def send_step(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
+    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STEP", "1")], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     if reply[0] == "ERROR":
@@ -84,6 +86,7 @@ def send_step(port=DEFAULT_PORT, timeout=3.0):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=DEFAULT_CTL_HOST, help=f"Server host (default: {DEFAULT_CTL_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--timeout", type=float, default=3.0)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -102,19 +105,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.action == "ping":
-            ping(args.port, args.timeout)
+            ping(args.port, host=args.host, timeout=args.timeout)
             print("ok")
         elif args.action == "status":
-            data = query_status(args.port, args.timeout)
+            data = query_status(args.port, host=args.host, timeout=args.timeout)
             if args.json:
                 print(json.dumps(data, sort_keys=False))
             else:
                 print(" ".join(f"{key}={value}" for key, value in data.items()))
         elif args.action == "day":
-            day = send_day(args.trading_day, args.port, args.timeout)
+            day = send_day(args.trading_day, args.port, host=args.host, timeout=args.timeout)
             print(f"trading_day={day}")
         elif args.action == "step":
-            data = send_step(args.port, args.timeout)
+            data = send_step(args.port, host=args.host, timeout=args.timeout)
             if args.json:
                 print(json.dumps(data, sort_keys=False))
             else:
