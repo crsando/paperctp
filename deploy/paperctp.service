@@ -1,0 +1,23 @@
+[Unit]
+Description=paperctp loopback paper trading simulator
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/src/paperctp
+Environment=PAPERCTP_LOG_LEVEL=info
+Environment=PAPERCTP_LOG_FORMAT=journal
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/paperctp
+ExecStart=%h/.local/bin/uv run --no-sync paperctp \
+    --port 18614 \
+    --market %h/src/paperctp/fixtures/demo_market.json \
+    --state %h/.local/share/paperctp/paper.sqlite
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=paperctp
+
+[Install]
+WantedBy=default.target

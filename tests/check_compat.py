@@ -6,14 +6,16 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
-from exchange import load_replay
-from market import Market
-from paper_server import start_server
-
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parent.parent
 CLIENT = PROJECT.parent / "ctp.luajit"
+sys.path.insert(0, str(PROJECT))
+
+from paperctp.exchange import load_replay
+from paperctp.market import Market
+from paperctp.server import start_server
 
 
 async def run_lua(script, *args, env, cwd):
@@ -45,7 +47,7 @@ async def check(libdir, trader):
         env = dict(os.environ, HOME=str(work / "home"), CTPC_LIBDIR=str(libdir.resolve()),
                    CTPC_PROVIDER_PAPERCTP=str(trader.resolve()),
                    CTPC_FLOW_DIR=str(flow), LUA_PATH=f"{CLIENT}/lua/?.lua;{CLIENT}/lua/?/init.lua;;")
-        market = Market.load(PROJECT / "demo_market.json")
+        market = Market.load(PROJECT / "fixtures" / "demo_market.json")
         market.day = "20270104"
         replay_path = work / "ticks.jsonl"
         ticks = [dict(type="TICK", trading_day=market.day, symbol="IF2701", bid="3900",
@@ -65,7 +67,7 @@ async def check(libdir, trader):
     app_id = "paper", auth_code = "0000000000000000", production = false, ctp_ver = "paperctp",
 }} }} }}
 ''', encoding="ascii")
-            await run_lua(PROJECT / "check_compat.lua", str(port), "--replay", env=env, cwd=work)
+            await run_lua(PROJECT / "tests" / "check_compat.lua", str(port), "--replay", env=env, cwd=work)
             example = CLIENT / "examples" / "trade.lua"
             dry_run = await run_lua(example, "paper", "buy", "rb2701", "--dry-run", env=env, cwd=work)
             if "buy rb2701(SHFE) 1 手 @ 3503  [open 1" not in dry_run or "OrderSysID=" in dry_run:

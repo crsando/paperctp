@@ -83,6 +83,18 @@ local ok, err = pcall(function ()
     assert(account.is_last and account.field.AccountID == "paper" and account.field.Available > 0)
     print("CTP paper account query returned funds")
 
+    -- Server-side validation returns structured OnRspOrderInsert errors instead of -1.
+    local bad_ref = assert(trader:next_order_ref())
+    local bad_req = trader:req("OrderInsert", {
+        InstrumentID = "rb2701", OrderRef = bad_ref, Direction = ctp.THOST_FTDC_D_Buy,
+        CombOffsetFlag = "0", CombHedgeFlag = "1", VolumeTotalOriginal = 0,
+        LimitPrice = 3500, OrderPriceType = ctp.THOST_FTDC_OPT_LimitPrice,
+        TimeCondition = ctp.THOST_FTDC_TC_GFD, VolumeCondition = ctp.THOST_FTDC_VC_AV,
+        ContingentCondition = ctp.THOST_FTDC_CC_Immediately,
+    })
+    assert(bad_req > 0)
+    wait_for("OnRspOrderInsert", bad_req, 1)
+
     local book = order_book.new()
     book:on_login(login.FrontID, login.SessionID, login.TradingDay)
     local id = assert(trader:order_insert("rb2701", 3500, 1, "0"))
@@ -235,12 +247,12 @@ local ok, err = pcall(function ()
     local settled = assert(query("QryTradingAccount")[1])
     assert(settled.TradingDay == next_day and settled.PositionProfit == 0 and settled.FrozenMargin == 0)
     assert(settled.PreBalance == settled.Balance)
-    local history = assert(query("QryTrade", filter)[1])
-    assert(history.TradingDay == login.TradingDay and history.TradeDate == login.TradingDay)
+    -- Day roll archives prior day orders and trades, matching real CTP intraday queries.
+    assert(#query("QryOrder", filter) == 0 and #query("QryTrade", filter) == 0)
     step(4, next_day)
     local next_depth = assert(query("QryDepthMarketData", {InstrumentID = "rb2701"})[1])
     assert(next_depth.TradingDay == next_day)
-    print("CTP received GFD expiry and queried the rolled account, current depth and original trade date")
+    print("CTP received GFD expiry and queried the rolled account, current depth and clean new-day ledger")
 end)
 trader:stop()
 assert(ok, err)

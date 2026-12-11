@@ -1,35 +1,50 @@
-CXX ?= c++
-CXXFLAGS ?= -O2 -Wall -Wextra
-UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
+UV ?= uv
+PYTHON ?= $(UV) run python
+HOST := $(shell uname -s):$(shell uname -m)
+DEFAULT_LIBDIR := $(if $(filter Darwin:arm64,$(HOST)),../ctp.luajit/build/ctp-6.7.13-macos,../ctp.luajit/build/ctp-6.7.10)
+DEFAULT_TRADER := $(if $(filter Darwin:arm64,$(HOST)),compat/build/thosttraderapi_se.framework,compat/build/libthosttraderapi_se.so)
+LIBDIR ?= $(DEFAULT_LIBDIR)
+TRADER ?= $(DEFAULT_TRADER)
 
-ifeq ($(UNAME_S):$(UNAME_M),Darwin:arm64)
-CTP_SDK ?= ../ctp.luajit/lib/ctp-6.7.13-macos
-SDK_CPPFLAGS = -DPAPERCTP_CTP_PRODUCTION_OPTION -isystem "$(abspath $(CTP_SDK))"
-SDK_CXXFLAGS = -arch arm64
-SDK_LIBS = -F"$(abspath $(CTP_SDK))" -framework thosttraderapi_se -Wl,-rpath,"$(abspath $(CTP_SDK))"
-SDK_DESCRIPTION = macOS arm64 CTP 6.7.13 framework (production or evaluation)
-else ifeq ($(UNAME_S):$(UNAME_M),Linux:x86_64)
-CTP_SDK ?= ../ctp.luajit/lib/ctp-6.7.10
-SDK_CPPFLAGS = -isystem "$(abspath $(CTP_SDK))"
-SDK_LIBS = -L"$(abspath $(CTP_SDK))" -lthosttraderapi_se -Wl,-rpath,"$(abspath $(CTP_SDK))"
-SDK_DESCRIPTION = Linux x86-64 CTP 6.7.10 shared library (SDK default mode)
-endif
+.PHONY: all build install sync test test-py test-compat test-probe syntax clean help
 
-.PHONY: all help clean
-all: ctp_trader_probe
+all: build
 
-ctp_trader_probe: ctp_trader_probe.cpp Makefile
-	$(if $(SDK_DESCRIPTION),,$(error Unsupported platform $(UNAME_S)/$(UNAME_M); see make help))
-	$(CXX) $(CPPFLAGS) $(SDK_CPPFLAGS) -DPAPERCTP_PROJECT_DIR='"$(CURDIR)"' $(CXXFLAGS) $(SDK_CXXFLAGS) -std=c++17 -pthread $< $(LDFLAGS) $(SDK_LIBS) $(LDLIBS) -o $@
+sync:
+	$(UV) sync
 
-help:
-	@printf '%s\n' 'make                       Build ctp_trader_probe' \
-	  'make CTP_SDK=/path/to/sdk    Override the vendor SDK directory' \
-	  'make clean                  Remove the generated executable' \
-	  'Supported SDKs              macOS arm64 CTP 6.7.13 and Linux x86-64 CTP 6.7.10' \
-	  'Selected SDK                $(or $(SDK_DESCRIPTION),unsupported platform)' \
-	  './ctp_trader_probe --help   Show probe arguments'
+build:
+	$(MAKE) -C compat
+
+install:
+	$(MAKE) -C compat install
+
+test: test-py syntax test-compat
+
+test-py:
+	$(PYTHON) -m unittest discover -s tests -v
+
+test-compat: build
+	$(PYTHON) tests/check_compat.py --libdir "$(LIBDIR)" --trader "$(TRADER)"
+
+test-probe:
+	$(PYTHON) -m unittest discover -s probe -v
+
+syntax:
+	$(MAKE) -C compat syntax
 
 clean:
-	$(RM) ctp_trader_probe
+	$(MAKE) -C compat clean
+	$(MAKE) -C probe clean
+
+help:
+	@printf '%s\n' \
+	  'make / make build        Build the compat Trader library' \
+	  'make sync                Create or update the uv virtual environment' \
+	  'make install             Install the compat Trader library into ctp.luajit' \
+	  'make test                Run Python unit tests, C++ syntax checks, and compat E2E tests' \
+	  'make test-py             Run Python simulator unit tests only' \
+	  'make test-compat         Run ctp.luajit compat integration tests' \
+	  'make test-probe          Run archived vendor protocol probe unit tests' \
+	  'make syntax              Syntax-check compat C++ for both macOS and Linux SDK headers' \
+	  'make clean               Remove build artifacts'

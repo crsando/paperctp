@@ -1,6 +1,9 @@
 __pycache__/
-/ctp_trader_probe
-/.ctp-probe-flow.*/
-/.ctpc-flow-*/
+.venv/
+*.egg-info/
+/probe/ctp_trader_probe
+/probe/.ctp-probe-flow.*/
+/probe/.ctpc-flow-*/
 /.paperctp-check-*/
+/tests/.paperctp-check-*/
 /compat/build/

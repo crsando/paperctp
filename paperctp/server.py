@@ -4,13 +4,17 @@
 import argparse
 import asyncio
 from decimal import Decimal
+import logging
 import re
+import signal
 import sqlite3
+import time
 
-from exchange import (
+from .exchange import (
     Exchange, LAST_PRICE_TRIGGERS, LIVE, Order, RequestError, clock_time, load_replay, require,
 )
-from market import MAX_INT, PRICE, SPLIT_EXCHANGES, Market, Position, parse_quote, trading_day
+from .log import configure_logging
+from .market import MAX_INT, PRICE, SPLIT_EXCHANGES, Market, Position, parse_quote, trading_day
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 18614
@@ -23,9 +27,10 @@ ARG_COUNTS = {
     "HELLO": (0, 1), "AUTH": (4,), "LOGIN": (3,), "SETTLE": (3,), "ACCOUNT": (3,),
     "POSITIONS": (1, 5), "ORDERS": (1, 8), "TRADES": (1, 8),
     "INSTRUMENT": (2, 5), "DEPTH": (3,), "INSERT": (7, 10, 12), "CANCEL": (3,),
-    "TICK": (11,), "DAY": (2,), "STEP": (1,), "SETTLEMENTS": (1, 2),
+    "TICK": (11,), "DAY": (2,), "STEP": (1,), "SETTLEMENTS": (1, 2), "STATUS": (1,),
 }
 MUTATING = {"LOGIN", "INSERT", "CANCEL", "TICK", "DAY", "STEP"}
+logger = logging.getLogger("paperctp")
 
 
 def request_id(value):
@@ -39,13 +44,20 @@ def rows(command, id_, data):
             for index, row in enumerate(data, 1)]
 
 
+def _format_peer(peer):
+    if isinstance(peer, tuple) and len(peer) >= 2:
+        return f"{peer[0]}:{peer[1]}"
+    return str(peer or "unknown")
+
+
 class Session:
-    def __init__(self, exchange):
+    def __init__(self, exchange, server_stats=None, peer="local"):
         self.exchange = exchange
+        self.server_stats = server_stats or (lambda: (0, 1))
+        self.peer = peer
         self.session_id = None
         self.state = "connected"
         self.identity = None
-        self.extended = False
 
     @property
     def account(self):
@@ -56,8 +68,17 @@ class Session:
         if command == "HELLO":
             require(not args or args == ["2"], "1", "Unsupported protocol version")
             self.advance("connected", "hello")
-            self.extended = bool(args)
             return [("OK",)]
+        if command == "STATUS":
+            require(self.state != "connected", "2", "HELLO required")
+            uptime_sec, client_count = self.server_stats()
+            active_orders = sum(len(bucket) for bucket in exchange.active_orders.values())
+            orders = sum(len(account.orders) for account in exchange.accounts.values())
+            trades = sum(len(account.trades) for account in exchange.accounts.values())
+            return [("STATUS", args[0], exchange.day, str(uptime_sec), str(client_count),
+                     str(len(exchange.accounts)), str(active_orders), str(orders), str(trades),
+                     str(len(exchange.quotes)), str(exchange.cursor), str(len(exchange.replay)),
+                     str(exchange.revision))]
         if command == "AUTH":
             _, broker, user, app = args
             self.validate_identifiers(broker, user, app)
@@ -71,6 +92,8 @@ class Session:
             self.session_id = str(exchange.next_session)
             exchange.next_session += 1
             max_ref = str(max(account.orders, default=0))
+            logger.info("login broker=%s user=%s session=%s day=%s max_ref=%s peer=%s",
+                        self.identity[0], self.identity[1], self.session_id, exchange.day, max_ref, self.peer)
             return [(command, *args, exchange.day, "1", self.session_id, max_ref)]
         if command == "SETTLE":
             self.check_identity(*args[1:])
@@ -86,8 +109,6 @@ class Session:
         if command == "ACCOUNT":
             self.check_identity(*filters)
             amounts = self.account.funds(exchange)
-            if not self.extended:
-                amounts = amounts[:2]
             return [(command, *args, *(format(amount, ".2f") for amount in amounts))]
         if command == "SETTLEMENTS":
             try:
@@ -123,8 +144,8 @@ class Session:
                 data = self.position_rows(symbol, venue)
             else:
                 orders = command == "ORDERS"
-                records = ([order.row(self.extended) for order in self.account.orders.values()]
-                           if orders else [trade if self.extended else trade[:10] for trade in self.account.trades])
+                records = ([order.row() for order in self.account.orders.values()]
+                           if orders else self.account.trades)
                 key_column, time_column = (3, 11) if orders else (4, 9)
                 data = [row for row in records if (not symbol or row[0] == symbol)
                         and (not venue or row[1] == venue) and (not key or row[key_column] == key)
@@ -138,6 +159,8 @@ class Session:
         if command == "STEP":
             advanced = exchange.step()
             response = ("STEP", id_, str(exchange.cursor), exchange.day, "OK" if advanced else "EOF")
+            logger.debug("step cursor=%d day=%s status=%s peer=%s",
+                         exchange.cursor, exchange.day, response[4], self.peer)
         else:
             try:
                 day = trading_day(args[1])
@@ -149,6 +172,8 @@ class Session:
                     row = dict(zip(("bid", "ask", "last", "lower", "upper", "bid_volume", "ask_volume", "time"),
                                    values[:5] + [int(value) for value in values[5:7]] + values[7:]))
                     exchange.tick(day, symbol, parse_quote(symbol, exchange.instruments[symbol], row))
+                    logger.debug("tick day=%s symbol=%s bid=%s ask=%s last=%s peer=%s",
+                                 day, symbol, values[0], values[1], values[2], self.peer)
                 else:
                     exchange.roll(day)
             except RequestError:
@@ -157,6 +182,7 @@ class Session:
                 raise RequestError("1", str(error)) from error
             response = (command, id_, day)
         if exchange.day != previous:
+            logger.info("day_roll from=%s to=%s peer=%s", previous, exchange.day, self.peer)
             exchange.notify(None, "DAY", (exchange.day,))
         return [response]
 
@@ -247,13 +273,17 @@ class Session:
         else:
             order.status = "b"
         account.orders[key] = order
-        accepted = order.row(True)
+        exchange.track_order(self.identity, order)
+        accepted = order.row()
         exchange.notify(self.identity, "ACK", accepted)
         exchange.match(symbol)
         if tif == "1" and order.status in LIVE:
-            account.release(order, ioc=True)
-            exchange.notify(self.identity, "ORDER", order.row(True))
-        return [("ORDER", id_, *self.order_fields(accepted))]
+            exchange.release_order(self.identity, order, ioc=True)
+            exchange.notify(self.identity, "ORDER", order.row())
+        logger.info("order_insert broker=%s user=%s ref=%s sysid=%s symbol=%s dir=%s offset=%s price=%s vol=%d status=%s",
+                    self.identity[0], self.identity[1], ref, order.sysid, symbol, direction, offset,
+                    price, order.volume, order.status)
+        return [("ORDER", id_, *accepted)]
 
     def cancel(self, id_, ref, sysid):
         require((ref or sysid) and (not ref or ORDER_REF.fullmatch(ref))
@@ -265,13 +295,12 @@ class Session:
             order = next((entry for entry in orders.values() if entry.sysid == sysid), None)
         require(order is not None and (not sysid or order.sysid == sysid), "4", "Order not found")
         require(order.status in LIVE, "4", "Order is no longer open")
-        self.account.release(order)
-        record = order.row(True)
+        self.exchange.release_order(self.identity, order)
+        record = order.row()
         self.exchange.notify(self.identity, "ACK", record)
-        return ("ORDER", id_, *self.order_fields(record))
-
-    def order_fields(self, record):
-        return record if self.extended else record[:12]
+        logger.info("order_cancel broker=%s user=%s ref=%s sysid=%s symbol=%s traded=%d",
+                    self.identity[0], self.identity[1], order.ref, order.sysid, order.symbol, order.traded)
+        return ("ORDER", id_, *record)
 
     def handle(self, line):
         fields = line.split("\t")
@@ -286,17 +315,64 @@ class Session:
             require(command == "HELLO" or request_id(args[0]), "1", "Invalid request ID")
             with self.exchange.transaction(command in MUTATING):
                 responses = self.command(command, args)
-                return responses, tuple(self.exchange.events)
+                events = tuple(self.exchange.events)
+            for identity, kind, record in events:
+                if kind == "TRADE":
+                    logger.info("trade broker=%s user=%s trade_id=%s sysid=%s symbol=%s price=%s vol=%s",
+                                identity[0], identity[1], record[4], record[3], record[0], record[7], record[8])
+            return responses, events
         except RequestError as error:
+            logger.warning("request_error cmd=%s req_id=%s code=%s msg=%s peer=%s",
+                           safe_command, req_id, error.code, error, self.peer)
             return [("ERROR", req_id, safe_command, error.code, str(error))], ()
-        except sqlite3.Error:
+        except sqlite3.Error as error:
             self.state, self.session_id = state, session_id
+            logger.error("persist_error cmd=%s req_id=%s err=%s peer=%s",
+                         safe_command, req_id, error, self.peer)
             return [("ERROR", req_id, safe_command, "7", "Paper state could not be saved")], ()
 
 
-def write_rows(writer, responses):
+class PaperServer:
+    """Wrap an asyncio.Server so shutdown closes active clients and the SQLite state DB."""
+
+    def __init__(self, server, exchange, clients):
+        self._server = server
+        self.exchange = exchange
+        self._clients = clients
+
+    @property
+    def sockets(self):
+        return self._server.sockets
+
+    def close(self):
+        self._server.close()
+        for writer in list(self._clients.values()):
+            if not writer.is_closing():
+                writer.close()
+
+    async def wait_closed(self):
+        try:
+            await self._server.wait_closed()
+        finally:
+            self.exchange.close()
+
+    async def serve_forever(self):
+        await self._server.serve_forever()
+
+    async def __aenter__(self):
+        await self._server.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.close()
+        await self.wait_closed()
+        return False
+
+
+def write_rows(writer, responses, peer="unknown"):
     if responses and not writer.is_closing():
         if writer.transport.get_write_buffer_size() >= MAX_PUSH_BUFFER:
+            logger.warning("push_buffer_overflow peer=%s", peer)
             writer.transport.abort()
             return
         writer.write("".join("\t".join(response) + "\n" for response in responses).encode("ascii"))
@@ -305,10 +381,16 @@ def write_rows(writer, responses):
 async def start_server(port=DEFAULT_PORT, market=None, *, state_path=None, replay=()):
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
+    started_at = time.monotonic()
+
+    def server_stats():
+        return int(time.monotonic() - started_at), len(clients)
 
     async def serve_client(reader, writer):
-        session = Session(exchange)
+        peer = _format_peer(writer.get_extra_info("peername"))
+        session = Session(exchange, server_stats=server_stats, peer=peer)
         clients[session] = writer
+        logger.debug("client_connect peer=%s clients=%d", peer, len(clients))
         try:
             while True:
                 try:
@@ -316,40 +398,73 @@ async def start_server(port=DEFAULT_PORT, market=None, *, state_path=None, repla
                 except asyncio.IncompleteReadError:
                     break
                 except asyncio.LimitOverrunError:
+                    logger.warning("oversized_line peer=%s", peer)
                     writer.write(b"ERROR\t0\tUNKNOWN\t1\tLine too long\n")
                     await writer.drain()
                     break
                 text = line[:-1].removesuffix(b"\r").decode("ascii", errors="replace")
                 responses, events = session.handle(text)
-                write_rows(writer, responses)
+                write_rows(writer, responses, peer)
                 for identity, kind, record in events:
-                    for peer, target in clients.items():
+                    for peer_session, target in list(clients.items()):
                         if kind == "DAY":
-                            if peer.extended and peer.state in ("logged_in", "settled"):
-                                write_rows(target, [("DAY", "", *record)])
-                        elif peer.identity == identity and peer.state == "settled":
+                            if peer_session.state in ("logged_in", "settled"):
+                                write_rows(target, [("DAY", "", *record)], peer_session.peer)
+                        elif peer_session.identity == identity and peer_session.state == "settled":
                             if kind == "TRADE":
-                                write_rows(target, [(kind, *(record if peer.extended else record[:10]))])
-                            elif kind != "ACK" or peer is not session:
-                                write_rows(target, [("ORDER", "", *peer.order_fields(record))])
+                                write_rows(target, [(kind, *record)], peer_session.peer)
+                            elif kind != "ACK" or peer_session is not session:
+                                write_rows(target, [("ORDER", "", *record)], peer_session.peer)
                 await writer.drain()
         except ConnectionError:
             pass
         finally:
             clients.pop(session, None)
+            logger.debug("client_disconnect peer=%s clients=%d", peer, len(clients))
             writer.close()
             try:
                 await writer.wait_closed()
             except ConnectionError:
                 pass
 
-    return await asyncio.start_server(serve_client, HOST, port, limit=MAX_LINE)
+    try:
+        server = await asyncio.start_server(serve_client, HOST, port, limit=MAX_LINE)
+    except Exception:
+        exchange.close()
+        raise
+    return PaperServer(server, exchange, clients)
 
 
 async def serve(port, market, state_path=None, replay=()):
-    async with await start_server(port, market, state_path=state_path, replay=replay) as server:
-        print(f"Listening on {HOST}:{server.sockets[0].getsockname()[1]}", flush=True)
-        await server.serve_forever()
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    stop_reason = []
+
+    def request_stop(sig):
+        if not stop_event.is_set():
+            stop_reason.append(sig.name)
+            stop_event.set()
+
+    installed = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, request_stop, sig)
+            installed.append(sig)
+        except NotImplementedError:
+            pass
+
+    try:
+        async with await start_server(port, market, state_path=state_path, replay=replay) as server:
+            bound_port = server.sockets[0].getsockname()[1]
+            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d",
+                        HOST, bound_port, server.exchange.day,
+                        state_path or "memory", len(server.exchange.replay))
+            await stop_event.wait()
+            logger.info("shutdown signal=%s", stop_reason[0] if stop_reason else "stop")
+        logger.info("stopped")
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
 
 
 def main():
@@ -358,10 +473,15 @@ def main():
     parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
     parser.add_argument("--state", help="SQLite state file for one paper server")
     parser.add_argument("--replay", help="JSONL tick/day events advanced with STEP")
+    parser.add_argument("--log-level", choices=("debug", "info", "warn", "warning", "error", "off"),
+                        help="Log level (default: PAPERCTP_LOG_LEVEL or info)")
+    parser.add_argument("--log-format", choices=("auto", "text", "journal"),
+                        help="Log format (default: PAPERCTP_LOG_FORMAT or auto)")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     try:
+        configure_logging(args.log_level, args.log_format)
         market = Market.load(args.market) if args.market else Market()
         replay = load_replay(args.replay, market) if args.replay else ()
         asyncio.run(serve(args.port, market, args.state, replay))

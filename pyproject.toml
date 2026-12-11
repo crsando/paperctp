@@ -1,0 +1,18 @@
+[project]
+name = "paperctp"
+version = "0.1.0"
+description = "Loopback CTP-compatible paper trading simulator for ctp.luajit"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+paperctp = "paperctp.server:main"
+paperctp-ctl = "paperctp.ctl:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["paperctp"]

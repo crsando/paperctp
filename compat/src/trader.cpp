@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <iomanip>
+#include <initializer_list>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -56,11 +57,48 @@ struct State {
     std::unordered_map<int, Pending> pending;
     std::string trading_day;
 
+    // Self-pipe to wake poll() immediately when outgoing data arrives or stopping.
+    int wake_read = -1;
+    int wake_write = -1;
+
     // These fields are owned by the worker.
     std::string broker;
     std::string user;
     int front_id = 0;
     int session_id = 0;
+
+    State() {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            if (fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+                fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0 && fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0) {
+                wake_read = fds[0];
+                wake_write = fds[1];
+            } else {
+                close(fds[0]);
+                close(fds[1]);
+            }
+        }
+    }
+
+    ~State() {
+        if (wake_read >= 0) close(wake_read);
+        if (wake_write >= 0) close(wake_write);
+    }
+
+    void wake() const {
+        if (wake_write >= 0) {
+            const char byte = 1;
+            while (write(wake_write, &byte, 1) < 0 && errno == EINTR) {}
+        }
+    }
+
+    void drain_wake() const {
+        if (wake_read >= 0) {
+            char buffer[64];
+            while (read(wake_read, buffer, sizeof(buffer)) > 0) {}
+        }
+    }
 
     template<class Callback>
     void notify(Callback callback) {
@@ -70,10 +108,15 @@ struct State {
         }
     }
 
-    bool consume(int id, std::string_view command, bool last = true) {
+    bool consume(int id, std::initializer_list<std::string_view> commands, bool last = true) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto entry = pending.find(id);
-        if (entry == pending.end() || entry->second.command != command) {
+        if (entry == pending.end()) {
+            return false;
+        }
+        const bool match = std::any_of(commands.begin(), commands.end(),
+                                       [&](std::string_view cmd) { return entry->second.command == cmd; });
+        if (!match) {
             return false;
         }
         if (last) {
@@ -81,11 +124,19 @@ struct State {
         }
         return true;
     }
+
+    bool consume(int id, std::string_view command, bool last = true) {
+        return consume(id, {command}, last);
+    }
 };
 
 template<std::size_t N>
 std::string field(const char (&value)[N]) {
     return std::string(value, std::find(value, value + N, '\0'));
+}
+
+std::string char_field(char value) {
+    return value ? std::string(1, value) : std::string{};
 }
 
 template<std::size_t N>
@@ -109,6 +160,9 @@ bool decimal(const std::string &text, double &value) {
 }
 
 std::string price_text(double value) {
+    if (value == 0.0) {
+        return "0";
+    }
     std::ostringstream output;
     output.imbue(std::locale::classic());
     output << std::fixed << std::setprecision(8) << value;
@@ -149,18 +203,21 @@ int queue(State &state, int id, const char *command, std::initializer_list<std::
         return -1;
     }
     line += '\n';
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.stopping || !state.connected || state.pending.size() >= max_pending ||
-        state.pending.count(id) != 0) {
-        return -1;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.stopping || !state.connected || state.pending.size() >= max_pending ||
+            state.pending.count(id) != 0) {
+            return -1;
+        }
+        if (!order_ref.empty() && std::any_of(state.pending.begin(), state.pending.end(), [&](const auto &entry) {
+                return entry.second.command == command && entry.second.order_ref == order_ref;
+            })) {
+            return -1;
+        }
+        state.pending.emplace(id, Pending{command, std::move(order_ref)});
+        state.outgoing.push_back(std::move(line));
     }
-    if (!order_ref.empty() && std::any_of(state.pending.begin(), state.pending.end(), [&](const auto &entry) {
-            return entry.second.command == command && entry.second.order_ref == order_ref;
-        })) {
-        return -1;
-    }
-    state.pending.emplace(id, Pending{command, std::move(order_ref)});
-    state.outgoing.push_back(std::move(line));
+    state.wake();
     return 0;
 }
 
@@ -172,14 +229,14 @@ void set_identity(Record &record, const State &state) {
 }
 
 bool parse_order(const State &state, const Fields &f, std::size_t offset, CThostFtdcOrderField &order) {
-    const bool conditional = f.size() == offset + 19;
-    const bool extended = conditional || f.size() == offset + 17;
-    if (!extended && f.size() != offset + 12) return false;
+    if (f.size() != offset + 19) return false;
     const auto *p = f.data() + offset;
     if (p[4].size() != 1 || p[5].size() != 1 || p[9].size() != 1 ||
+        p[14].size() != 1 || p[15].size() != 1 || p[16].size() != 1 || p[17].size() != 1 ||
         !decimal(p[6], order.LimitPrice) || !integer(p[7], order.VolumeTotalOriginal) ||
         !integer(p[8], order.VolumeTraded) || order.VolumeTraded < 0 ||
-        order.VolumeTraded > order.VolumeTotalOriginal || !integer(p[10], order.RequestID)) {
+        order.VolumeTraded > order.VolumeTotalOriginal || !integer(p[10], order.RequestID) ||
+        !integer(p[13], order.SessionID) || !decimal(p[18], order.StopPrice)) {
         return false;
     }
     set_identity(order, state);
@@ -189,39 +246,25 @@ bool parse_order(const State &state, const Fields &f, std::size_t offset, CThost
     set(order.ExchangeID, p[1]);
     set(order.OrderRef, p[2]);
     set(order.OrderSysID, p[3]);
-    set(order.InsertDate, state.trading_day);
+    set(order.TradingDay, p[12]);
+    set(order.InsertDate, p[12]);
     set(order.InsertTime, p[11]);
     order.FrontID = state.front_id;
-    order.SessionID = state.session_id;
     order.Direction = p[4][0];
     order.CombOffsetFlag[0] = p[5][0];
     order.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
-    order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
     order.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
-    order.TimeCondition = THOST_FTDC_TC_GFD;
-    order.VolumeCondition = THOST_FTDC_VC_AV;
-    order.ContingentCondition = THOST_FTDC_CC_Immediately;
     order.OrderStatus = p[9][0];
     order.VolumeTotal = order.VolumeTotalOriginal - order.VolumeTraded;
-    if (extended) {
-        if (!integer(p[13], order.SessionID) || p[14].size() != 1 ||
-            p[15].size() != 1 || p[16].size() != 1) return false;
-        set(order.TradingDay, p[12]);
-        set(order.InsertDate, p[12]);
-        order.OrderPriceType = p[14][0];
-        order.TimeCondition = p[15][0];
-        order.VolumeCondition = p[16][0];
-    }
-    if (conditional) {
-        if (p[17].size() != 1 || !decimal(p[18], order.StopPrice)) return false;
-        order.ContingentCondition = p[17][0];
-    }
+    order.OrderPriceType = p[14][0];
+    order.TimeCondition = p[15][0];
+    order.VolumeCondition = p[16][0];
+    order.ContingentCondition = p[17][0];
     return true;
 }
 
 bool parse_trade(const State &state, const Fields &f, std::size_t offset, CThostFtdcTradeField &trade) {
-    const bool extended = f.size() == offset + 11;
-    if (!extended && f.size() != offset + 10) return false;
+    if (f.size() != offset + 11) return false;
     const auto *p = f.data() + offset;
     if (p[5].size() != 1 || p[6].size() != 1 || !decimal(p[7], trade.Price) ||
         !integer(p[8], trade.Volume) || trade.Volume <= 0) {
@@ -235,8 +278,8 @@ bool parse_trade(const State &state, const Fields &f, std::size_t offset, CThost
     set(trade.OrderRef, p[2]);
     set(trade.OrderSysID, p[3]);
     set(trade.TradeID, p[4]);
-    set(trade.TradingDay, extended ? p[10] : state.trading_day);
-    set(trade.TradeDate, extended ? p[10] : state.trading_day);
+    set(trade.TradingDay, p[10]);
+    set(trade.TradeDate, p[10]);
     set(trade.TradeTime, p[9]);
     trade.Direction = p[5][0];
     trade.OffsetFlag = p[6][0];
@@ -331,7 +374,7 @@ bool response(State &state, const Fields &f) {
         if (!f[1].empty()) {
             int id = 0;
             if (!integer(f[1], id)) return false;
-            state.consume(id, order.OrderStatus == THOST_FTDC_OST_Canceled ? "CANCEL" : "INSERT");
+            state.consume(id, {"INSERT", "CANCEL"});
         }
         state.notify([&](auto &spi) { spi.OnRtnOrder(&order); });
         return true;
@@ -406,16 +449,15 @@ bool response(State &state, const Fields &f) {
         }
         return true;
     }
-    if (f[0] == "ACCOUNT" && (f.size() == 6 || f.size() == 13)) {
+    if (f[0] == "ACCOUNT" && f.size() == 13) {
         CThostFtdcTradingAccountField account{};
-        if (!decimal(f[4], account.Balance) || !decimal(f[5], account.Available)) {
+        if (!decimal(f[4], account.Balance) || !decimal(f[5], account.Available) ||
+            !decimal(f[6], account.CurrMargin) || !decimal(f[7], account.FrozenMargin) ||
+            !decimal(f[8], account.Commission) || !decimal(f[9], account.CloseProfit) ||
+            !decimal(f[10], account.PositionProfit) || !decimal(f[11], account.FrozenCommission) ||
+            !decimal(f[12], account.PreBalance)) {
             return false;
         }
-        if (f.size() == 13 &&
-            (!decimal(f[6], account.CurrMargin) || !decimal(f[7], account.FrozenMargin) ||
-             !decimal(f[8], account.Commission) || !decimal(f[9], account.CloseProfit) ||
-             !decimal(f[10], account.PositionProfit) || !decimal(f[11], account.FrozenCommission) ||
-             !decimal(f[12], account.PreBalance))) return false;
         set(account.BrokerID, f[2]);
         set(account.AccountID, f[3]);
         set(account.TradingDay, state.trading_day);
@@ -487,7 +529,16 @@ void session(State &state) {
     std::string incoming;
     std::string outgoing = "HELLO\t2\n";
     std::size_t sent = 0;
-    while (!state.stopping && (greeted || Clock::now() < handshake_deadline)) {
+    while (!state.stopping) {
+        int timeout_ms = state.wake_read >= 0 ? -1 : 20;
+        if (!greeted) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                handshake_deadline - Clock::now()).count();
+            if (remaining <= 0) {
+                return;
+            }
+            timeout_ms = static_cast<int>(std::min<long long>(remaining, state.wake_read >= 0 ? remaining : 20));
+        }
         if (greeted && outgoing.empty()) {
             std::lock_guard<std::mutex> lock(state.mutex);
             if (!state.outgoing.empty()) {
@@ -495,15 +546,22 @@ void session(State &state) {
                 state.outgoing.pop_front();
             }
         }
-        pollfd descriptor{fd, static_cast<short>(POLLIN | (outgoing.empty() ? 0 : POLLOUT)), 0};
-        const int ready = poll(&descriptor, 1, 20);
+        pollfd descriptors[2] = {
+            {fd, static_cast<short>(POLLIN | (outgoing.empty() ? 0 : POLLOUT)), 0},
+            {state.wake_read, POLLIN, 0},
+        };
+        const nfds_t nfds = state.wake_read >= 0 ? 2 : 1;
+        const int ready = poll(descriptors, nfds, timeout_ms);
         if (state.stopping || (ready < 0 && errno != EINTR)) {
             return;
+        }
+        if (nfds == 2 && (descriptors[1].revents & POLLIN)) {
+            state.drain_wake();
         }
         if (ready <= 0) {
             continue;
         }
-        if (connecting) {
+        if (connecting && (descriptors[0].revents & (POLLOUT | POLLIN | POLLERR | POLLHUP))) {
             int error = 0;
             socklen_t length = sizeof(error);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
@@ -511,7 +569,7 @@ void session(State &state) {
             }
             connecting = false;
         }
-        if (descriptor.revents & POLLOUT) {
+        if (!connecting && (descriptors[0].revents & POLLOUT)) {
             const auto count = send(fd, outgoing.data() + sent, outgoing.size() - sent, send_flags);
             if (count < 0 && !temporary_error()) {
                 return;
@@ -524,7 +582,7 @@ void session(State &state) {
                 }
             }
         }
-        if (descriptor.revents & POLLIN) {
+        if (descriptors[0].revents & POLLIN) {
             char buffer[max_line];
             const auto count = recv(fd, buffer, sizeof(buffer), 0);
             if (count == 0 || (count < 0 && !temporary_error())) {
@@ -532,13 +590,14 @@ void session(State &state) {
             }
             if (count > 0) {
                 incoming.append(buffer, static_cast<std::size_t>(count));
-                auto newline = incoming.find('\n');
+                std::size_t pos = 0;
+                auto newline = incoming.find('\n', pos);
                 while (newline != std::string::npos && !state.stopping) {
-                    if (newline >= max_line) {
+                    if (newline - pos >= max_line) {
                         return;
                     }
-                    const std::string line = incoming.substr(0, newline);
-                    incoming.erase(0, newline + 1);
+                    const std::string_view line(incoming.data() + pos, newline - pos);
+                    pos = newline + 1;
                     if (!greeted) {
                         if (line != "OK" || !outgoing.empty()) {
                             return;
@@ -552,13 +611,16 @@ void session(State &state) {
                     } else if (!response(state, split(line))) {
                         return;
                     }
-                    newline = incoming.find('\n');
+                    newline = incoming.find('\n', pos);
+                }
+                if (pos > 0) {
+                    incoming.erase(0, pos);
                 }
                 if (incoming.size() >= max_line) {
                     return;
                 }
             }
-        } else if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        } else if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             return;
         }
     }
@@ -622,6 +684,7 @@ public:
 
     void Release() override {
         state_->stopping = true;
+        state_->wake();
         if (worker_.joinable()) {
             if (worker_.get_id() == std::this_thread::get_id()) {
                 worker_.detach();
@@ -691,41 +754,29 @@ public:
     }
 
     int ReqOrderInsert(CThostFtdcInputOrderField *request, int id) override {
-        if (!request) return -1;
-        const char price_type = request->OrderPriceType ? request->OrderPriceType : THOST_FTDC_OPT_LimitPrice;
-        const char tif = request->TimeCondition ? request->TimeCondition : THOST_FTDC_TC_GFD;
-        const char volume = request->VolumeCondition ? request->VolumeCondition : THOST_FTDC_VC_AV;
-        const char condition = request->ContingentCondition ? request->ContingentCondition : THOST_FTDC_CC_Immediately;
-        const bool immediate = condition == THOST_FTDC_CC_Immediately;
-        const bool last_price_trigger = condition == THOST_FTDC_CC_LastPriceGreaterThanStopPrice ||
-            condition == THOST_FTDC_CC_LastPriceGreaterEqualStopPrice ||
-            condition == THOST_FTDC_CC_LastPriceLesserThanStopPrice ||
-            condition == THOST_FTDC_CC_LastPriceLesserEqualStopPrice;
-        if (!std::isfinite(request->LimitPrice) || request->VolumeTotalOriginal <= 0 ||
-            !std::isfinite(request->StopPrice) || (immediate ? request->StopPrice != 0 : request->StopPrice <= 0) ||
-            (price_type == THOST_FTDC_OPT_LimitPrice ? request->LimitPrice <= 0 : request->LimitPrice != 0) ||
-            (request->CombHedgeFlag[0] != 0 && request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation) ||
+        if (!request || !std::isfinite(request->LimitPrice) || !std::isfinite(request->StopPrice)) {
+            return -1;
+        }
+        // Reject CTP-only flags not represented on the wire; all other order rules live on the server.
+        if ((request->CombHedgeFlag[0] != 0 && request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation) ||
             std::any_of(request->CombHedgeFlag + 1, request->CombHedgeFlag + sizeof(request->CombHedgeFlag),
                         [](char flag) { return flag != 0; }) ||
             std::any_of(request->CombOffsetFlag + 1, request->CombOffsetFlag + sizeof(request->CombOffsetFlag),
                         [](char flag) { return flag != 0; }) ||
             request->UserForceClose || request->IsAutoSuspend ||
-            (request->ForceCloseReason != 0 && request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose) ||
-            (price_type != THOST_FTDC_OPT_LimitPrice && price_type != THOST_FTDC_OPT_AnyPrice &&
-             price_type != THOST_FTDC_OPT_LastPrice) ||
-            (tif != THOST_FTDC_TC_GFD && tif != THOST_FTDC_TC_IOC) ||
-            (volume != THOST_FTDC_VC_AV && volume != THOST_FTDC_VC_CV) ||
-            (tif != THOST_FTDC_TC_IOC && (price_type != THOST_FTDC_OPT_LimitPrice || volume != THOST_FTDC_VC_AV)) ||
-            (!immediate && (!last_price_trigger || tif != THOST_FTDC_TC_GFD))) {
+            (request->ForceCloseReason != 0 && request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose)) {
             return -1;
         }
+        const char price_type = request->OrderPriceType ? request->OrderPriceType : THOST_FTDC_OPT_LimitPrice;
+        const char tif = request->TimeCondition ? request->TimeCondition : THOST_FTDC_TC_GFD;
+        const char volume = request->VolumeCondition ? request->VolumeCondition : THOST_FTDC_VC_AV;
+        const char condition = request->ContingentCondition ? request->ContingentCondition : THOST_FTDC_CC_Immediately;
         const auto ref = field(request->OrderRef);
         return queue(*state_, id, "INSERT", {field(request->InstrumentID), ref,
-            std::string(1, request->Direction), std::string(1, request->CombOffsetFlag[0]),
-            price_type == THOST_FTDC_OPT_LimitPrice ? price_text(request->LimitPrice) : "0",
-            std::to_string(request->VolumeTotalOriginal),
-            std::string(1, price_type), std::string(1, tif), std::string(1, volume),
-            std::string(1, condition), immediate ? "0" : price_text(request->StopPrice)}, ref);
+            char_field(request->Direction), char_field(request->CombOffsetFlag[0]),
+            price_text(request->LimitPrice), std::to_string(request->VolumeTotalOriginal),
+            char_field(price_type), char_field(tif), char_field(volume),
+            char_field(condition), price_text(request->StopPrice)}, ref);
     }
 
     int ReqOrderAction(CThostFtdcInputOrderActionField *request, int id) override {

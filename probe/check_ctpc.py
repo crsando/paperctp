@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from paperctp import session
 
 PROJECT = Path(__file__).resolve().parent
-CLIENT = PROJECT.parent / "ctp.luajit"
+CLIENT = PROJECT.parent.parent / "ctp.luajit"
 
 
 async def check(libdir):

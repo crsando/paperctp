@@ -1,6 +1,6 @@
 """Shared matching, accounting and optional durable state for the paper front."""
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -9,7 +9,7 @@ import json
 import operator
 import sqlite3
 
-from market import MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
+from .market import MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
 
 ZERO = Decimal(0)
 QUEUED = ("1", "3")
@@ -87,15 +87,11 @@ class Order:
     def open_side(self):
         return "2" if self.direction == "0" else "3"
 
-    def row(self, extended=False):
-        fields = (self.symbol, self.exchange, self.ref, self.sysid, self.direction,
-                  self.offset, self.price, str(self.volume), str(self.traded), self.status,
-                  self.request, self.time)
-        if extended:
-            fields += (self.day, self.session, self.price_type, self.tif, self.volume_condition)
-            if self.condition != "1":
-                fields += (self.condition, self.stop_price)
-        return fields
+    def row(self):
+        return (self.symbol, self.exchange, self.ref, self.sysid, self.direction,
+                self.offset, self.price, str(self.volume), str(self.traded), self.status,
+                self.request, self.time, self.day, self.session, self.price_type, self.tif,
+                self.volume_condition, self.condition, self.stop_price)
 
 
 @dataclass
@@ -195,6 +191,7 @@ class Exchange:
         self.quotes = {symbol: replace(quote) for symbol, quote in market.quotes.items()}
         self.marks = {symbol: quote.last for symbol, quote in self.quotes.items()}
         self.accounts = {}
+        self.active_orders = {}
         first_tick_day = replay[0][1] if replay and replay[0][0] == "TICK" else None
         self.day = market.day or first_tick_day or datetime.now(timezone.utc).strftime("%Y%m%d")
         self.initial_day = self.day
@@ -205,20 +202,47 @@ class Exchange:
         self.state_path = state_path
         self.revision = 0
         self.config = hashlib.sha256(repr((market, replay)).encode()).hexdigest()
+        self._db = None
+        self._last_snapshot = None
         if state_path is None:
             self.validate_replay()
         else:
-            with closing(sqlite3.connect(self.state_path)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("CREATE TABLE IF NOT EXISTS paper_state "
-                           "(id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER, payload TEXT)")
-                saved = db.execute("SELECT revision, payload FROM paper_state").fetchone()
-                if saved is not None:
-                    self.revision, payload = saved
-                    self.restore(payload)
-                self.validate_replay()
-                if saved is None:
-                    db.execute("INSERT INTO paper_state VALUES (1, 0, ?)", (self.snapshot(),))
+            self._open_state()
+
+    def _open_state(self):
+        db = sqlite3.connect(self.state_path, isolation_level=None)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS paper_state "
+                       "(id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER, payload TEXT)")
+            saved = db.execute("SELECT revision, payload FROM paper_state").fetchone()
+            if saved is not None:
+                self.revision, payload = saved
+                self.restore(payload)
+            self.validate_replay()
+            if saved is None:
+                payload = self.snapshot()
+                db.execute("INSERT INTO paper_state VALUES (1, 0, ?)", (payload,))
+            db.execute("COMMIT")
+            self._last_snapshot = payload
+            self._db = db
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.close()
+            raise
+
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def validate_replay(self):
         day = self.initial_day
@@ -252,24 +276,40 @@ class Exchange:
     def notify(self, identity, kind, record):
         self.events.append((identity, kind, record))
 
+    def track_order(self, identity, order):
+        self.active_orders.setdefault(order.symbol, {})[(identity, order.sysid)] = order
+
+    def release_order(self, identity, order, ioc=False):
+        self.accounts[identity].release(order, ioc=ioc)
+        self._untrack_order(identity, order)
+
+    def _untrack_order(self, identity, order):
+        bucket = self.active_orders.get(order.symbol)
+        if bucket is not None:
+            bucket.pop((identity, order.sysid), None)
+            if not bucket:
+                del self.active_orders[order.symbol]
+
     def match(self, symbol):
         quote = self.quotes.get(symbol)
-        if quote is None:
+        if quote is None or symbol not in self.active_orders:
             return
         instrument = self.instruments[symbol]
         self.activate_conditions(symbol, quote.last)
+        live = self.active_orders.get(symbol)
+        if not live:
+            return
         for direction, opposite, volume_field in (("0", quote.ask, "ask_volume"),
                                                   ("1", quote.bid, "bid_volume")):
             candidates = []
-            for identity, account in self.accounts.items():
-                for order in account.orders.values():
-                    if order.symbol != symbol or order.direction != direction or order.status not in QUEUED:
-                        continue
-                    limit = {"1": opposite, "4": quote.last}.get(order.price_type, Decimal(order.price))
-                    crosses = limit >= opposite if direction == "0" else limit <= opposite
-                    if crosses and quote.lower <= limit <= quote.upper:
-                        priority = -limit if direction == "0" else limit
-                        candidates.append((order.price_type != "1", priority, order.priority, identity, order))
+            for (identity, _), order in live.items():
+                if order.direction != direction or order.status not in QUEUED:
+                    continue
+                limit = {"1": opposite, "4": quote.last}.get(order.price_type, Decimal(order.price))
+                crosses = limit >= opposite if direction == "0" else limit <= opposite
+                if crosses and quote.lower <= limit <= quote.upper:
+                    priority = -limit if direction == "0" else limit
+                    candidates.append((order.price_type != "1", priority, order.priority, identity, order))
             for _, _, _, identity, order in sorted(candidates):
                 depth = getattr(quote, volume_field)
                 size = min(order.remaining, depth)
@@ -286,17 +326,19 @@ class Exchange:
                     variation = (quote.last - opposite) * instrument.multiplier * sign
                     available = account.funds(self)[1]
                     if held + size > MAX_INT or available + (order.margin_unit - margin + variation) * size < 0:
-                        account.release(order, ioc=order.tif == "1")
-                        self.notify(identity, "ORDER", order.row(True))
+                        self.release_order(identity, order, ioc=order.tif == "1")
+                        self.notify(identity, "ORDER", order.row())
                         continue
                 setattr(quote, volume_field, depth - size)
                 account.fill(order, instrument, opposite, size)
+                if order.status not in LIVE:
+                    self._untrack_order(identity, order)
                 trade = (symbol, order.exchange, order.ref, order.sysid, str(self.next_trade), direction,
                          order.offset, format(opposite, "f"), str(size), quote.time, self.day)
                 self.next_trade += 1
                 account.trades.append(trade)
                 self.notify(identity, "TRADE", trade)
-                self.notify(identity, "ORDER", order.row(True))
+                self.notify(identity, "ORDER", order.row())
 
     def queue_order(self, order):
         order.priority = self.next_priority
@@ -304,15 +346,17 @@ class Exchange:
         order.status = "3"
 
     def activate_conditions(self, symbol, last):
+        live = self.active_orders.get(symbol)
+        if not live:
+            return
         triggered = []
-        for identity, account in self.accounts.items():
-            for order in account.orders.values():
-                if (order.symbol == symbol and order.status == "b"
-                        and LAST_PRICE_TRIGGERS[order.condition](last, Decimal(order.stop_price))):
-                    triggered.append((int(order.sysid), identity, order))
+        for (identity, _), order in live.items():
+            if (order.status == "b"
+                    and LAST_PRICE_TRIGGERS[order.condition](last, Decimal(order.stop_price))):
+                triggered.append((int(order.sysid), identity, order))
         for _, identity, order in sorted(triggered):
             self.queue_order(order)
-            self.notify(identity, "ORDER", order.row(True))
+            self.notify(identity, "ORDER", order.row())
 
     def tick(self, day, symbol, quote):
         require(day == self.day, "1", "Tick trading day does not match active trading day")
@@ -330,7 +374,7 @@ class Exchange:
             for order in account.orders.values():
                 if order.status in LIVE:
                     account.release(order)
-                    self.notify(identity, "ORDER", order.row(True))
+                    self.notify(identity, "ORDER", order.row())
             funds = account.funds(self)
             variation = funds[6] if self.market.mark_on_roll else ZERO
             account.settlements.append((self.day, *funds, variation))
@@ -344,7 +388,10 @@ class Exchange:
                         basis = self.marks.get(symbol, basis)
                     self.merge(positions.setdefault((symbol, side, "2"), Position()), position.volume, basis)
             account.positions = positions
+            account.orders.clear()
+            account.trades.clear()
             account.commission = account.close_profit = ZERO
+        self.active_orders.clear()
         self.day = day
         self.quotes.clear()
 
@@ -362,15 +409,14 @@ class Exchange:
     @contextmanager
     def transaction(self, mutating):
         self.events.clear()
-        before = self.snapshot() if mutating and self.state_path is not None else None
         try:
             yield
-            if before is not None:
+            if mutating and self._db is not None:
                 self.persist()
         except Exception:
             self.events.clear()
-            if before is not None:
-                self.restore(before)
+            if mutating and self._last_snapshot is not None:
+                self.restore(self._last_snapshot)
             raise
 
     def snapshot(self):
@@ -396,7 +442,9 @@ class Exchange:
                        for symbol, row in state["quotes"].items()}
         self.marks = {symbol: Decimal(price) for symbol, price in state["marks"].items()}
         self.accounts = {}
+        self.active_orders = {}
         for identity, cash, fee, profit, pre_balance, positions, orders, trades, settlements in state["accounts"]:
+            identity_key = tuple(identity)
             account = Account(Decimal(cash), {}, commission=Decimal(fee), close_profit=Decimal(profit),
                               pre_balance=Decimal(pre_balance))
             for key, row in positions:
@@ -406,18 +454,29 @@ class Exchange:
             for row in orders:
                 row["margin_unit"] = Decimal(row["margin_unit"])
                 row["reserved"] = [(tuple(key), size) for key, size in row["reserved"]]
-                account.orders[int(row["ref"])] = Order(**row)
+                order = Order(**row)
+                account.orders[int(row["ref"])] = order
+                if order.status in LIVE:
+                    self.track_order(identity_key, order)
             account.trades = [tuple(trade) for trade in trades]
             account.settlements = [(day, *(Decimal(amount) for amount in amounts))
                                    for day, *amounts in settlements]
-            self.accounts[tuple(identity)] = account
+            self.accounts[identity_key] = account
 
     def persist(self):
-        if self.state_path is None:
+        if self._db is None:
             return
-        with closing(sqlite3.connect(self.state_path)) as db, db:
-            updated = db.execute("UPDATE paper_state SET revision=revision+1, payload=? "
-                                 "WHERE id=1 AND revision=?", (self.snapshot(), self.revision))
+        payload = self.snapshot()
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+            updated = self._db.execute("UPDATE paper_state SET revision=revision+1, payload=? "
+                                       "WHERE id=1 AND revision=?", (payload, self.revision))
             if updated.rowcount != 1:
                 raise sqlite3.OperationalError("Paper state changed in another server")
+            self._db.execute("COMMIT")
+        except Exception:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
         self.revision += 1
+        self._last_snapshot = payload

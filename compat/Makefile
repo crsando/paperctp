@@ -1,7 +1,10 @@
 CXX ?= c++
-PYTHON ?= python3
+UV ?= uv
+PYTHON ?= $(UV) run --project .. python
 SDK_ROOT ?= ../../ctp.luajit/lib
 BUILD ?= build
+DEBUG ?= 0
+SANITIZE ?= 0
 MAC_SDK := $(SDK_ROOT)/ctp-6.7.13-macos
 LINUX_SDK := $(SDK_ROOT)/ctp-6.7.10
 FRAMEWORK := $(BUILD)/thosttraderapi_se.framework
@@ -11,6 +14,14 @@ LINUX_LIBRARY := $(BUILD)/libthosttraderapi_se.so
 MAC_GEN := $(BUILD)/generated/mac
 LINUX_GEN := $(BUILD)/generated/linux
 COMMON := -std=c++17 -pthread -Wall -Wextra
+ifeq ($(DEBUG),1)
+COMMON += -O0 -g
+else
+COMMON += -O2
+endif
+ifeq ($(SANITIZE),1)
+COMMON += -fsanitize=address,undefined -fno-omit-frame-pointer
+endif
 MAC_FLAGS := -arch arm64 -DPAPERCTP_MAC_SDK -isystem $(MAC_SDK) -I$(MAC_GEN)
 LINUX_FLAGS := -DPAPERCTP_LINUX_SDK -isystem $(LINUX_SDK) -I$(LINUX_GEN)
 SOURCES := src/trader.cpp
@@ -19,7 +30,7 @@ DEFAULT_LIBDIR := $(if $(filter Darwin:arm64,$(HOST)),../../ctp.luajit/build/ctp
 LIBDIR ?= $(DEFAULT_LIBDIR)
 PROVIDER_DIR = $(LIBDIR)/providers/paperctp
 
-.PHONY: all mac linux install syntax syntax-mac syntax-linux
+.PHONY: all mac linux install syntax syntax-mac syntax-linux clean
 all: $(if $(filter Darwin:arm64,$(HOST)),mac,$(if $(filter Linux:x86_64,$(HOST)),linux))
 	$(if $(filter Darwin:arm64 Linux:x86_64,$(HOST)),,$(error Unsupported platform $(HOST)))
 
@@ -52,6 +63,7 @@ $(FRAMEWORK_BINARY): $(SOURCES) $(MAC_GEN)/autostub.h Makefile
 	ln -sfn Versions/Current/thosttraderapi_se $(FRAMEWORK)/thosttraderapi_se
 
 $(LINUX_LIBRARY): $(SOURCES) $(LINUX_GEN)/autostub.h Makefile
+	mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(LINUX_FLAGS) -m64 -fPIC -shared $(SOURCES) $(LDFLAGS) \
 		-Wl,-soname,libthosttraderapi_se.so -o "$@"
 
@@ -60,3 +72,6 @@ syntax-mac: $(MAC_GEN)/autostub.h
 
 syntax-linux: $(LINUX_GEN)/autostub.h
 	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(LINUX_FLAGS) -fsyntax-only $(SOURCES)
+
+clean:
+	rm -rf "$(BUILD)"
