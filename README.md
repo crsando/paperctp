@@ -67,7 +67,7 @@ uv sync
 uv run paperctp --market fixtures/demo_market.json --web-port 18615
 ```
 
-开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面（展示多账户资金概览、风险度、今昨仓持仓明细，以及盘口、当日委托、当日成交与历史日结 Tab；支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
+开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面：通过顶部账户选择框切换任意系统已登记账户（无需客户端当前在线），查看账户余额与风险度、历史资金净值曲线（随开户/成交/行情盯市/日切持久化记录到 SQLite `account_history`）、当前今昨仓持仓，以及当日委托、当日成交、当前盘口与历史日结 Tab（支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
 
 ### 已接通的 CTP 交易接口
 
@@ -86,7 +86,7 @@ uv run paperctp --market fixtures/demo_market.json --web-port 18615
 
 ### 快照、撮合与账务规则
 
-- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（`rb2701`、`cu2701`、`IF2701`、`IH2701`、`IC2701`、`IM2701`）；`quotes` 提供初始盘口；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
+- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（`rb2701`、`cu2701`、`IF2701`、`IH2701`、`IC2701`、`IM2701`）；`quotes` 提供初始盘口；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；可选 `accounts` 列表（`broker`、`user` 及可选 `starting_cash`）在启动时预登记账户；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
 - **撮合规则**：所有账户共用一份外部买卖一档。报单和每次 `TICK` 均尝试撮合（先买后卖；市价 IOC 优先，其次价格-时间优先，按对手一档价成交并扣减盘口量）。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码及原始请求字段；在途队列超限时客户端返回 `-2`。
 - **报单类型**：
   - 限价 GFD（无报价时可挂起，价格超出涨跌停时暂停参与撮合）；

@@ -2,7 +2,9 @@
 
 import asyncio
 from decimal import Decimal
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import aiohttp
@@ -46,6 +48,8 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
                     html = await resp.text()
                     self.assertIn("paperctp", html)
+                    self.assertIn("account-select", html)
+                    self.assertIn("chart-stage", html)
                     self.assertIn("/static/app.js", html)
 
                 for asset, expected_ct in (("style.css", "text/css"), ("app.js", "javascript")):
@@ -113,7 +117,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(pos_by_key[("m2701", "combined")]["frozen"], 1)
                     self.assertEqual(pos_by_key[("m2701", "combined")]["closable"], 0)
 
-                # Activity endpoint returns newest-first orders and trades.
+                # Activity endpoint returns newest-first orders, trades, and equity history.
                 async with http.get(f"{base_url}/api/accounts/9999/alice/activity") as resp:
                     self.assertEqual(resp.status, 200)
                     act = await resp.json()
@@ -123,8 +127,20 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(act["orders"][0]["is_live"])
                     self.assertEqual(len(act["trades"]), 2)
                     self.assertEqual(act["settlements"], [])
+                    # History should capture init + 2 trades + 1 mark tick.
+                    self.assertEqual([p["event"] for p in act["history"]], ["init", "trade", "trade", "tick"])
 
-                # Roll trading day and verify historical settlement shows up in activity.
+                # Dedicated history endpoint supports limit and day filter.
+                async with http.get(f"{base_url}/api/accounts/9999/alice/history?limit=2") as resp:
+                    self.assertEqual(resp.status, 200)
+                    hist = await resp.json()
+                    self.assertEqual(len(hist["points"]), 2)
+                    self.assertEqual(hist["points"][0]["event"], "init")
+                    self.assertEqual(hist["points"][-1]["event"], "tick")
+                async with http.get(f"{base_url}/api/accounts/9999/alice/history?limit=bad") as resp:
+                    self.assertEqual(resp.status, 400)
+
+                # Roll trading day and verify historical settlement + day_roll equity point.
                 await self._send_lines(tcp_port, ["HELLO\t3", "DAY\t7\t20270105"])
                 async with http.get(f"{base_url}/api/accounts/9999/alice/activity") as resp:
                     self.assertEqual(resp.status, 200)
@@ -134,10 +150,62 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rolled["settlements"][0]["trading_day"], "20270104")
                     self.assertEqual(rolled["orders"], [])
                     self.assertEqual(rolled["trades"], [])
+                    self.assertEqual(rolled["history"][-1]["event"], "day_roll")
 
                 # Unknown account returns 404.
                 async with http.get(f"{base_url}/api/accounts/9999/nobody/activity") as resp:
                     self.assertEqual(resp.status, 404)
+                async with http.get(f"{base_url}/api/accounts/9999/nobody/history") as resp:
+                    self.assertEqual(resp.status, 404)
+
+    async def test_preregistered_accounts_and_sqlite_equity_history_persistence(self):
+        with TemporaryDirectory(prefix=".paperctp-check-", dir=ROOT) as directory:
+            market_path = Path(directory) / "market.json"
+            state_path = Path(directory) / "paper.sqlite"
+            market_path.write_text(json.dumps({
+                "trading_day": "20270104",
+                "quotes": {
+                    "rb2701": {
+                        "bid": 3500, "ask": 3501, "last": 3500, "lower": 3300, "upper": 3700,
+                        "bid_volume": 4, "ask_volume": 4, "time": "09:30:00",
+                    }
+                },
+                "accounts": [
+                    {"broker": "9999", "user": "seeded", "starting_cash": 500000},
+                ],
+            }), encoding="ascii")
+            market = Market.load(market_path)
+
+            async with await start_server(0, market, host=LOOPBACK, state_path=state_path, web_port=0) as server:
+                tcp_port = server.sockets[0].getsockname()[1]
+                async with aiohttp.ClientSession() as http:
+                    # Pre-registered account is immediately available before any CTP login.
+                    async with http.get(f"{server.web.url}/api/snapshot") as resp:
+                        snap = await resp.json()
+                        self.assertEqual(len(snap["accounts"]), 1)
+                        self.assertEqual(snap["accounts"][0]["user"], "seeded")
+                        self.assertEqual(snap["accounts"][0]["funds"]["balance"], "500000.00")
+
+                    await self._send_lines(tcp_port, [
+                        "HELLO\t3",
+                        "AUTH\t1\t9999\tseeded\tapp",
+                        "LOGIN\t2\t9999\tseeded",
+                        "SETTLE\t3\t9999\tseeded",
+                        "INSERT\t4\trb2701\t1\t0\t0\t3501\t1",
+                        "TICK\t5\t20270104\trb2701\t3519\t3521\t3520\t3300\t3700\t4\t4\t09:31:00",
+                        # Same last price -> balance unchanged, should not add duplicate tick point.
+                        "TICK\t6\t20270104\trb2701\t3519\t3521\t3520\t3300\t3700\t4\t4\t09:32:00",
+                    ])
+
+            # Restart against the same SQLite DB and verify account & equity history persist intact.
+            async with await start_server(0, market, host=LOOPBACK, state_path=state_path, web_port=0) as server:
+                async with aiohttp.ClientSession() as http:
+                    async with http.get(f"{server.web.url}/api/accounts/9999/seeded/history") as resp:
+                        self.assertEqual(resp.status, 200)
+                        hist = await resp.json()
+                        self.assertEqual([p["event"] for p in hist["points"]], ["init", "trade", "tick"])
+                        self.assertEqual(hist["points"][0]["balance"], "500000.00")
+                        self.assertEqual(hist["points"][-1]["balance"], "500190.00")
 
 
 if __name__ == "__main__":

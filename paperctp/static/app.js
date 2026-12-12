@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const ALL_KEY = "__all__";
+  const STORAGE_KEY = "paperctp.selectedAccount";
   const OFFSET_LABELS = {
     open: "开仓",
     close: "平仓",
@@ -16,17 +16,37 @@
 
   const state = {
     snapshot: null,
-    selectedAccount: null,
-    activeTab: "quotes",
+    selectedAccount: loadStoredAccount(),
+    activeTab: "orders",
+    chartMetric: "balance",
+    chartScope: "all",
     activity: null,
     activityKey: null,
-    activityRevision: null,
+    activitySig: null,
+    chartMeta: null,
     timerId: null,
     intervalMs: 2000,
     inflight: false,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function loadStoredAccount() {
+    try {
+      return window.localStorage.getItem(STORAGE_KEY) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveStoredAccount(key) {
+    try {
+      if (key) window.localStorage.setItem(STORAGE_KEY, key);
+      else window.localStorage.removeItem(STORAGE_KEY);
+    } catch (_) {
+      // Ignore storage errors in private browsing modes.
+    }
+  }
 
   function esc(value) {
     return String(value ?? "")
@@ -51,6 +71,33 @@
     if (num < 0) return `-${abs}`;
     if (signed && num > 0) return `+${abs}`;
     return abs;
+  }
+
+  function fmtAxisMoney(num) {
+    if (!Number.isFinite(num)) return "-";
+    const abs = Math.abs(num);
+    if (abs >= 1e8) return `${(num / 1e8).toFixed(2)}亿`;
+    if (abs >= 1e5) return `${(num / 1e4).toFixed(2)}万`;
+    return num.toLocaleString("en-US", {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
+    });
+  }
+
+  function fmtTime(ts, multiDay) {
+    const d = new Date(Number(ts) * 1000);
+    if (Number.isNaN(d.getTime())) return "-";
+    const pad = (n) => String(n).padStart(2, "0");
+    const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    if (!multiDay) return hms;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtDateTime(ts) {
+    const d = new Date(Number(ts) * 1000);
+    if (Number.isNaN(d.getTime())) return "-";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function pnlClass(str) {
@@ -116,68 +163,34 @@
       state.selectedAccount = null;
       return;
     }
-    if (state.selectedAccount === ALL_KEY && accounts.length > 1) {
-      return;
-    }
     const exists = accounts.some((a) => accountKey(a) === state.selectedAccount);
     if (!exists) {
       state.selectedAccount = accountKey(accounts[0]);
+      saveStoredAccount(state.selectedAccount);
     }
   }
 
-  function renderAccountBar(accounts) {
-    const bar = $("account-bar");
-    const pills = $("account-pills");
+  function renderAccountSelector(accounts) {
+    const select = $("account-select");
+    $("account-count-badge").textContent = `已登记 ${accounts.length} 个账户`;
+
     if (!accounts.length) {
-      bar.classList.add("hidden");
+      select.disabled = true;
+      select.innerHTML = `<option value="">暂无系统登记账户</option>`;
       return;
     }
-    bar.classList.remove("hidden");
-    const items = [];
-    for (const acct of accounts) {
-      const key = accountKey(acct);
-      const active = state.selectedAccount === key ? " active" : "";
-      const lots = acct.counts.position_lots;
-      items.push(
-        `<button type="button" class="account-pill${active}" data-account="${esc(key)}">` +
-          `<span>${esc(acct.broker)} / ${esc(acct.user)}</span>` +
-          `<span class="pill-sub num">${lots > 0 ? `${lots}手` : "空仓"}</span>` +
-        `</button>`
-      );
-    }
-    if (accounts.length > 1) {
-      const active = state.selectedAccount === ALL_KEY ? " active" : "";
-      items.push(
-        `<button type="button" class="account-pill${active}" data-account="${ALL_KEY}">` +
-          `<span>全部账户汇总</span>` +
-          `<span class="pill-sub num">${accounts.length}</span>` +
-        `</button>`
-      );
-    }
-    pills.innerHTML = items.join("");
-  }
 
-  function renderOverview(accounts) {
-    const tbody = $("overview-tbody");
-    tbody.innerHTML = accounts
+    select.disabled = false;
+    select.innerHTML = accounts
       .map((acct) => {
-        const f = acct.funds;
         const key = accountKey(acct);
-        return (
-          `<tr class="clickable" data-select-account="${esc(key)}">` +
-            `<td class="symbol-cell">${esc(acct.broker)} / ${esc(acct.user)}</td>` +
-            `<td class="num">${fmtMoney(f.balance)}</td>` +
-            `<td class="num">${fmtMoney(f.available)}</td>` +
-            `<td class="num ${riskClass(f.risk_ratio)}">${esc(f.risk_ratio_pct)}%</td>` +
-            `<td class="num ${pnlClass(f.day_pnl)}">${fmtMoney(f.day_pnl, true)} <span class="sub-dim">(${Number(f.day_pnl_pct) > 0 ? "+" : ""}${esc(f.day_pnl_pct)}%)</span></td>` +
-            `<td class="num ${pnlClass(f.position_profit)}">${fmtMoney(f.position_profit, true)}</td>` +
-            `<td class="num ${pnlClass(f.close_profit)}">${fmtMoney(f.close_profit, true)}</td>` +
-            `<td class="num">${fmtMoney(f.commission)}</td>` +
-            `<td class="num">${acct.counts.position_lots}手 / ${acct.counts.active_orders}笔</td>` +
-          `</tr>`
-        );
+        const lots = acct.counts.position_lots;
+        const posText = lots > 0 ? `${lots}手` : "空仓";
+        const label = `${acct.broker} / ${acct.user}  —  权益 ${fmtMoney(acct.funds.balance)} · ${posText}`;
+        return `<option value="${esc(key)}">${esc(label)}</option>`;
       })
       .join("");
+    select.value = state.selectedAccount;
   }
 
   function renderFunds(acct, server) {
@@ -190,7 +203,7 @@
     const dayPctSign = Number(f.day_pnl_pct) > 0 ? "+" : "";
     const kpis = [
       {
-        label: "动态权益",
+        label: "动态权益（余额）",
         value: fmtMoney(f.balance),
         cls: "",
         sub: `当日 ${fmtMoney(f.day_pnl, true)} (${dayPctSign}${f.day_pnl_pct}%)`,
@@ -253,6 +266,250 @@
     ]
       .map((html) => `<span class="secondary-item">${html}</span>`)
       .join("");
+  }
+
+  function renderEquityChart(history, server) {
+    const stage = $("chart-stage");
+    const statsEl = $("chart-stats");
+    const countEl = $("chart-points-count");
+    const tooltip = $("chart-tooltip");
+    tooltip.classList.add("hidden");
+    state.chartMeta = null;
+
+    const raw = Array.isArray(history) ? history : [];
+    const points =
+      state.chartScope === "today" && server && server.trading_day
+        ? raw.filter((p) => p.trading_day === server.trading_day)
+        : raw;
+
+    countEl.textContent = `${points.length} 点`;
+    if (!points.length) {
+      statsEl.innerHTML = `<span class="chart-stat">暂无历史净值记录</span>`;
+      stage.innerHTML = `<div class="empty-cell">等待账户产生净值记录</div>`;
+      return;
+    }
+
+    const field = state.chartMetric === "available" ? "available" : "balance";
+    const values = points.map((p) => Number(p[field]));
+    const firstVal = values[0];
+    const lastVal = values[values.length - 1];
+    const change = lastVal - firstVal;
+    const changePct = firstVal > 0 ? (change / firstVal) * 100 : 0;
+
+    let minVal = values[0];
+    let maxVal = values[0];
+    let peak = values[0];
+    let maxDD = 0;
+    for (const v of values) {
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+      if (v > peak) peak = v;
+      if (peak > 0) {
+        const dd = ((peak - v) / peak) * 100;
+        if (dd > maxDD) maxDD = dd;
+      }
+    }
+
+    const changePctSign = changePct > 0 ? "+" : "";
+    statsEl.innerHTML = [
+      `区间起始<strong class="num">${fmtMoney(firstVal)}</strong>`,
+      `最新<strong class="num">${fmtMoney(lastVal)}</strong>`,
+      `区间变动<strong class="num ${pnlClass(change)}">${fmtMoney(change, true)} (${changePctSign}${changePct.toFixed(2)}%)</strong>`,
+      `区间最高<strong class="num">${fmtMoney(maxVal)}</strong>`,
+      `区间最低<strong class="num">${fmtMoney(minVal)}</strong>`,
+      `最大回撤<strong class="num ${maxDD >= 5 ? "risk-warn" : ""}">${maxDD.toFixed(2)}%</strong>`,
+    ]
+      .map((html) => `<span class="chart-stat">${html}</span>`)
+      .join("");
+
+    const W = 920;
+    const H = 230;
+    const padL = 74;
+    const padR = 20;
+    const padT = 16;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    let yMin = minVal;
+    let yMax = maxVal;
+    if (yMax === yMin) {
+      const span = Math.max(Math.abs(yMax) * 0.005, 100);
+      yMin -= span;
+      yMax += span;
+    } else {
+      const margin = (yMax - yMin) * 0.12;
+      yMin -= margin;
+      yMax += margin;
+    }
+
+    const xOf = (idx) =>
+      points.length === 1 ? padL + plotW * 0.5 : padL + (idx / (points.length - 1)) * plotW;
+    const yOf = (val) => padT + ((yMax - val) / (yMax - yMin)) * plotH;
+
+    const coords = points.map((p, i) => ({
+      x: xOf(i),
+      y: yOf(values[i]),
+      val: values[i],
+      point: p,
+    }));
+
+    const strokeColor = change > 0 ? "#dc2626" : change < 0 ? "#059669" : "#2563eb";
+    const fillTop = change > 0 ? "rgba(220, 38, 38, 0.16)" : change < 0 ? "rgba(5, 150, 105, 0.16)" : "rgba(37, 99, 235, 0.14)";
+    const fillBottom = "rgba(255, 255, 255, 0.0)";
+
+    // Y gridlines (4 ticks)
+    const yTicks = 4;
+    const gridParts = [];
+    for (let i = 0; i <= yTicks; i++) {
+      const ratio = i / yTicks;
+      const val = yMax - ratio * (yMax - yMin);
+      const y = padT + ratio * plotH;
+      gridParts.push(
+        `<line class="chart-grid-line" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" />` +
+        `<text class="chart-axis-text" x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${esc(fmtAxisMoney(val))}</text>`
+      );
+    }
+
+    // Baseline dashed line at first value
+    const baseY = yOf(firstVal);
+    gridParts.push(
+      `<line class="chart-base-line" x1="${padL}" y1="${baseY.toFixed(1)}" x2="${W - padR}" y2="${baseY.toFixed(1)}" />`
+    );
+
+    // X axis labels
+    const uniqueDays = new Set(points.map((p) => p.trading_day));
+    const multiDay = uniqueDays.size > 1;
+    const xLabelIndices = [];
+    if (points.length === 1) {
+      xLabelIndices.push(0);
+    } else {
+      const labelCount = Math.min(5, points.length);
+      for (let i = 0; i < labelCount; i++) {
+        const idx = Math.round((i * (points.length - 1)) / (labelCount - 1));
+        if (!xLabelIndices.includes(idx)) xLabelIndices.push(idx);
+      }
+    }
+    const xLabels = xLabelIndices.map((idx) => {
+      const c = coords[idx];
+      const anchor = idx === 0 && points.length > 1 ? "start" : idx === points.length - 1 && points.length > 1 ? "end" : "middle";
+      return `<text class="chart-axis-text" x="${c.x.toFixed(1)}" y="${H - 8}" text-anchor="${anchor}">${esc(fmtTime(c.point.ts, multiDay))}</text>`;
+    });
+
+    // Line & area path
+    let lineMarkup = "";
+    if (coords.length >= 2) {
+      const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+      const area =
+        `M ${coords[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} ` +
+        coords.map((c) => `L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ") +
+        ` L ${coords[coords.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+      lineMarkup =
+        `<path d="${area}" fill="url(#eq-grad)" />` +
+        `<polyline fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${poly}" />`;
+    }
+
+    // Event dots when point count is modest, or always mark latest point
+    const dots = [];
+    if (coords.length <= 60) {
+      for (const c of coords) {
+        const r = c.point.event === "trade" || c.point.event === "day_roll" ? 3.5 : 2.5;
+        dots.push(
+          `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="#ffffff" stroke="${strokeColor}" stroke-width="1.8" />`
+        );
+      }
+    } else {
+      const last = coords[coords.length - 1];
+      dots.push(
+        `<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.5" fill="#ffffff" stroke="${strokeColor}" stroke-width="2" />`
+      );
+    }
+
+    const noteHtml =
+      points.length === 1
+        ? `<div class="chart-note">当前为账户初始基线点；产生行情盯市变化、成交或日切后，净值曲线将自动延展</div>`
+        : "";
+
+    stage.innerHTML =
+      `<svg class="equity-svg" id="equity-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">` +
+        `<defs>` +
+          `<linearGradient id="eq-grad" x1="0" y1="0" x2="0" y2="1">` +
+            `<stop offset="0%" stop-color="${fillTop}" />` +
+            `<stop offset="100%" stop-color="${fillBottom}" />` +
+          `</linearGradient>` +
+        `</defs>` +
+        gridParts.join("") +
+        lineMarkup +
+        dots.join("") +
+        xLabels.join("") +
+        `<line id="chart-hover-line" class="chart-hover-line hidden" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" />` +
+        `<circle id="chart-hover-dot" class="hidden" cx="0" cy="0" r="5" fill="${strokeColor}" stroke="#ffffff" stroke-width="2" />` +
+        `<rect id="chart-hit-area" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" />` +
+      `</svg>` +
+      noteHtml;
+
+    state.chartMeta = { W, padL, plotW, coords };
+    bindChartHover();
+  }
+
+  function bindChartHover() {
+    const svg = $("equity-svg");
+    const hit = $("chart-hit-area");
+    const hoverLine = $("chart-hover-line");
+    const hoverDot = $("chart-hover-dot");
+    const tooltip = $("chart-tooltip");
+    const body = $("chart-body");
+    if (!svg || !hit || !state.chartMeta) return;
+
+    const showAt = (clientX) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((clientX - rect.left) / rect.width) * state.chartMeta.W;
+      const { coords } = state.chartMeta;
+      let nearest = coords[0];
+      let bestDist = Math.abs(svgX - nearest.x);
+      for (let i = 1; i < coords.length; i++) {
+        const d = Math.abs(svgX - coords[i].x);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = coords[i];
+        }
+      }
+
+      hoverLine.setAttribute("x1", nearest.x.toFixed(1));
+      hoverLine.setAttribute("x2", nearest.x.toFixed(1));
+      hoverLine.classList.remove("hidden");
+      hoverDot.setAttribute("cx", nearest.x.toFixed(1));
+      hoverDot.setAttribute("cy", nearest.y.toFixed(1));
+      hoverDot.classList.remove("hidden");
+
+      const p = nearest.point;
+      tooltip.innerHTML =
+        `<div class="chart-tooltip-head">` +
+          `<span class="num">${esc(fmtDateTime(p.ts))}</span>` +
+          `<span>${esc(p.event_label || p.event)}</span>` +
+        `</div>` +
+        `<div class="chart-tooltip-row"><span>交易日</span><strong class="num">${esc(p.trading_day)}</strong></div>` +
+        `<div class="chart-tooltip-row"><span>动态权益</span><strong class="num">${fmtMoney(p.balance)}</strong></div>` +
+        `<div class="chart-tooltip-row"><span>可用资金</span><strong class="num">${fmtMoney(p.available)}</strong></div>` +
+        `<div class="chart-tooltip-row"><span>持仓浮盈</span><strong class="num">${fmtMoney(p.position_profit, true)}</strong></div>` +
+        `<div class="chart-tooltip-row"><span>平仓盈亏</span><strong class="num">${fmtMoney(p.close_profit, true)}</strong></div>` +
+        `<div class="chart-tooltip-row"><span>占用保证金</span><strong class="num">${fmtMoney(p.margin)}</strong></div>`;
+      tooltip.classList.remove("hidden");
+
+      const bodyRect = body.getBoundingClientRect();
+      const relX = clientX - bodyRect.left;
+      const tipW = tooltip.offsetWidth || 220;
+      const left = relX + 14 + tipW > bodyRect.width ? Math.max(8, relX - tipW - 14) : relX + 14;
+      tooltip.style.left = `${left}px`;
+    };
+
+    hit.addEventListener("mousemove", (e) => showAt(e.clientX));
+    hit.addEventListener("mouseleave", () => {
+      hoverLine.classList.add("hidden");
+      hoverDot.classList.add("hidden");
+      tooltip.classList.add("hidden");
+    });
   }
 
   function renderPositions(acct) {
@@ -364,7 +621,7 @@
     return `${dir} <span class="sub-dim">${esc(off)}</span>`;
   }
 
-  function renderActivity(activity, acct) {
+  function renderActivity(activity, acct, server) {
     const ordersCount = acct ? acct.counts.orders : 0;
     const tradesCount = acct ? acct.counts.trades : 0;
     const settleCount = acct ? acct.counts.settlements : 0;
@@ -377,10 +634,9 @@
     const settleBody = $("settlements-tbody");
 
     if (!acct) {
-      const msg = state.selectedAccount === ALL_KEY ? "请选择单个账户查看明细" : "暂无选中账户";
-      ordersBody.innerHTML = `<tr><td colspan="8" class="empty-cell">${msg}</td></tr>`;
-      tradesBody.innerHTML = `<tr><td colspan="8" class="empty-cell">${msg}</td></tr>`;
-      settleBody.innerHTML = `<tr><td colspan="9" class="empty-cell">${msg}</td></tr>`;
+      ordersBody.innerHTML = `<tr><td colspan="8" class="empty-cell">暂无已登记账户</td></tr>`;
+      tradesBody.innerHTML = `<tr><td colspan="8" class="empty-cell">暂无已登记账户</td></tr>`;
+      settleBody.innerHTML = `<tr><td colspan="9" class="empty-cell">暂无已登记账户</td></tr>`;
       return;
     }
 
@@ -388,8 +644,11 @@
       ordersBody.innerHTML = `<tr><td colspan="8" class="empty-cell">加载中...</td></tr>`;
       tradesBody.innerHTML = `<tr><td colspan="8" class="empty-cell">加载中...</td></tr>`;
       settleBody.innerHTML = `<tr><td colspan="9" class="empty-cell">加载中...</td></tr>`;
+      renderEquityChart([], server);
       return;
     }
+
+    renderEquityChart(activity.history, server);
 
     if (!activity.orders.length) {
       ordersBody.innerHTML = `<tr><td colspan="8" class="empty-cell">当日无委托记录</td></tr>`;
@@ -457,7 +716,7 @@
   }
 
   function currentAccount() {
-    if (!state.snapshot || !state.selectedAccount || state.selectedAccount === ALL_KEY) {
+    if (!state.snapshot || !state.selectedAccount) {
       return null;
     }
     return state.snapshot.accounts.find((a) => accountKey(a) === state.selectedAccount) || null;
@@ -469,47 +728,36 @@
 
     renderServerMeta(snap.server);
     ensureSelection(snap.accounts);
-    renderAccountBar(snap.accounts);
+    renderAccountSelector(snap.accounts);
     renderQuotes(snap.quotes);
 
     const emptyBox = $("empty-accounts");
-    const overviewSection = $("overview-section");
     const detailSection = $("account-detail");
 
     if (!snap.accounts.length) {
       emptyBox.classList.remove("hidden");
-      overviewSection.classList.add("hidden");
       detailSection.classList.add("hidden");
-      renderActivity(null, null);
-      return;
-    }
-
-    emptyBox.classList.add("hidden");
-    if (state.selectedAccount === ALL_KEY) {
-      overviewSection.classList.remove("hidden");
-      detailSection.classList.add("hidden");
-      renderOverview(snap.accounts);
-      renderActivity(null, null);
+      renderActivity(null, null, snap.server);
       return;
     }
 
     const acct = currentAccount();
-    overviewSection.classList.add("hidden");
+    emptyBox.classList.add("hidden");
     detailSection.classList.remove("hidden");
     renderFunds(acct, snap.server);
     renderPositions(acct);
-    renderActivity(state.activityKey === accountKey(acct) ? state.activity : null, acct);
+    renderActivity(state.activityKey === accountKey(acct) ? state.activity : null, acct, snap.server);
   }
 
   function activitySignature(acct, server) {
     const c = acct.counts;
-    return `${server.revision}:${server.trading_day}:${c.orders}:${c.trades}:${c.active_orders}:${c.settlements}:${acct.funds.balance}`;
+    return `${server.revision}:${server.trading_day}:${c.orders}:${c.trades}:${c.active_orders}:${c.settlements}:${acct.funds.balance}:${acct.funds.available}`;
   }
 
   async function fetchActivity(acct, server) {
     const key = accountKey(acct);
     const sig = activitySignature(acct, server);
-    if (state.activityKey === key && state.activityRevision === sig && state.activity) {
+    if (state.activityKey === key && state.activitySig === sig && state.activity) {
       return;
     }
     const url = `/api/accounts/${encodeURIComponent(acct.broker)}/${encodeURIComponent(acct.user)}/activity`;
@@ -526,8 +774,8 @@
     if (state.selectedAccount === key) {
       state.activity = data;
       state.activityKey = key;
-      state.activityRevision = sig;
-      renderActivity(data, currentAccount());
+      state.activitySig = sig;
+      renderActivity(data, currentAccount(), state.snapshot.server);
     }
   }
 
@@ -573,41 +821,53 @@
     });
   }
 
+  $("account-select").addEventListener("change", (event) => {
+    const next = event.target.value || null;
+    state.selectedAccount = next;
+    saveStoredAccount(next);
+    state.activitySig = null;
+    renderAll();
+    const acct = currentAccount();
+    if (acct && state.snapshot) {
+      fetchActivity(acct, state.snapshot.server).catch((err) =>
+        setError(`获取账户明细失败：${err.message || err}`)
+      );
+    }
+  });
+
   document.addEventListener("click", (event) => {
-    const pill = event.target.closest("[data-account]");
-    if (pill) {
-      state.selectedAccount = pill.dataset.account;
-      renderAll();
-      const acct = currentAccount();
-      if (acct && state.snapshot) {
-        fetchActivity(acct, state.snapshot.server).catch((err) =>
-          setError(`获取账户明细失败：${err.message || err}`)
-        );
-      }
-      return;
-    }
-
-    const row = event.target.closest("[data-select-account]");
-    if (row) {
-      state.selectedAccount = row.dataset.selectAccount;
-      renderAll();
-      const acct = currentAccount();
-      if (acct && state.snapshot) {
-        fetchActivity(acct, state.snapshot.server).catch((err) =>
-          setError(`获取账户明细失败：${err.message || err}`)
-        );
-      }
-      return;
-    }
-
     const tab = event.target.closest(".tab[data-tab]");
     if (tab) {
       switchTab(tab.dataset.tab);
+      return;
+    }
+
+    const metricBtn = event.target.closest("[data-metric]");
+    if (metricBtn) {
+      state.chartMetric = metricBtn.dataset.metric;
+      document.querySelectorAll("[data-metric]").forEach((b) =>
+        b.classList.toggle("active", b.dataset.metric === state.chartMetric)
+      );
+      if (state.activity && state.snapshot) {
+        renderEquityChart(state.activity.history, state.snapshot.server);
+      }
+      return;
+    }
+
+    const scopeBtn = event.target.closest("[data-scope]");
+    if (scopeBtn) {
+      state.chartScope = scopeBtn.dataset.scope;
+      document.querySelectorAll("[data-scope]").forEach((b) =>
+        b.classList.toggle("active", b.dataset.scope === state.chartScope)
+      );
+      if (state.activity && state.snapshot) {
+        renderEquityChart(state.activity.history, state.snapshot.server);
+      }
     }
   });
 
   $("refresh-btn").addEventListener("click", () => {
-    state.activityRevision = null;
+    state.activitySig = null;
     refresh();
   });
 

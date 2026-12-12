@@ -8,10 +8,12 @@ import hashlib
 import json
 import operator
 import sqlite3
+import time
 
 from .market import MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
 
 ZERO = Decimal(0)
+HISTORY_LIMIT_MEMORY = 2000
 QUEUED = ("1", "3")
 LIVE = (*QUEUED, "b")
 LAST_PRICE_TRIGGERS = {"5": operator.gt, "6": operator.ge, "7": operator.lt, "8": operator.le}
@@ -113,6 +115,7 @@ class Account:
     close_profit: Decimal = ZERO
     pre_balance: Decimal = ZERO
     settlements: list = field(default_factory=list)
+    equity_history: list = field(default_factory=list)
 
     def funds(self, exchange):
         margin = profit = frozen_margin = frozen_fee = ZERO
@@ -227,6 +230,7 @@ class Exchange:
         self.replay = replay
         self.cursor = 0
         self.events = []
+        self._pending_history = []
         self.state_path = state_path
         self.revision = 0
         self.config = hashlib.sha256(repr((market, replay)).encode()).hexdigest()
@@ -234,8 +238,57 @@ class Exchange:
         self._last_snapshot = None
         if state_path is None:
             self.validate_replay()
+            self._seed_accounts()
         else:
             self._open_state()
+
+    def _seed_accounts(self):
+        for identity in self.market.accounts:
+            self.account(identity)
+
+    def _init_history_schema(self, db):
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS account_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "ts INTEGER NOT NULL, "
+            "trading_day TEXT NOT NULL, "
+            "broker TEXT NOT NULL, "
+            "user_id TEXT NOT NULL, "
+            "event TEXT NOT NULL, "
+            "balance TEXT NOT NULL, "
+            "available TEXT NOT NULL, "
+            "margin TEXT NOT NULL, "
+            "close_profit TEXT NOT NULL, "
+            "position_profit TEXT NOT NULL, "
+            "commission TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_account_history_acct "
+            "ON account_history (broker, user_id, id)"
+        )
+
+    def _load_last_history_points(self, db):
+        for identity, account in self.accounts.items():
+            row = db.execute(
+                "SELECT ts, trading_day, event, balance, available, margin, "
+                "close_profit, position_profit, commission "
+                "FROM account_history WHERE broker=? AND user_id=? ORDER BY id DESC LIMIT 1",
+                identity,
+            ).fetchone()
+            if row is not None:
+                account.equity_history = [row]
+            else:
+                account.equity_history = []
+
+    def _flush_history(self, db):
+        if self._pending_history:
+            db.executemany(
+                "INSERT INTO account_history "
+                "(broker, user_id, ts, trading_day, event, balance, available, margin, "
+                "close_profit, position_profit, commission) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                self._pending_history,
+            )
 
     def _open_state(self):
         db = sqlite3.connect(self.state_path, isolation_level=None)
@@ -244,18 +297,28 @@ class Exchange:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS paper_state "
                        "(id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER, payload TEXT)")
+            self._init_history_schema(db)
             saved = db.execute("SELECT revision, payload FROM paper_state").fetchone()
             if saved is not None:
                 self.revision, payload = saved
                 self.restore(payload)
+                self._load_last_history_points(db)
+                for identity, account in self.accounts.items():
+                    if not account.equity_history:
+                        self.record_equity(identity, "init", force=True)
+                self._flush_history(db)
             self.validate_replay()
             if saved is None:
+                self._seed_accounts()
                 payload = self.snapshot()
                 db.execute("INSERT INTO paper_state VALUES (1, 0, ?)", (payload,))
+                self._flush_history(db)
             db.execute("COMMIT")
+            self._pending_history.clear()
             self._last_snapshot = payload
             self._db = db
         except Exception:
+            self._pending_history.clear()
             if db.in_transaction:
                 db.execute("ROLLBACK")
             db.close()
@@ -290,9 +353,63 @@ class Exchange:
                     basis = seed.basis if seed.basis is not None else self.initial_marks.get(symbol)
                     open_basis = seed.open_basis if seed.open_basis is not None else basis
                     self.merge(positions.setdefault(key, Position()), seed.volume, basis, open_basis)
-            cash = self.market.starting_cash
+            seeded_cash = self.market.accounts.get(identity)
+            cash = seeded_cash if seeded_cash is not None else self.market.starting_cash
             self.accounts[identity] = Account(cash, positions, pre_balance=cash)
+            self.record_equity(identity, "init", force=True)
         return self.accounts[identity]
+
+    def record_equity(self, identity, event, *, force=False):
+        account = self.accounts[identity]
+        balance, available, margin, _, commission, close_profit, position_profit, _, _ = account.funds(self)
+        bal_str = format(balance, ".2f")
+        if not force and account.equity_history:
+            last = account.equity_history[-1]
+            if last[1] == self.day and last[3] == bal_str:
+                return
+        row = (
+            int(time.time()),
+            self.day,
+            event,
+            bal_str,
+            format(available, ".2f"),
+            format(margin, ".2f"),
+            format(close_profit, ".2f"),
+            format(position_profit, ".2f"),
+            format(commission, ".2f"),
+        )
+        account.equity_history.append(row)
+        if self._db is None and len(account.equity_history) > HISTORY_LIMIT_MEMORY:
+            del account.equity_history[:-HISTORY_LIMIT_MEMORY]
+        self._pending_history.append((identity[0], identity[1], *row))
+
+    def get_equity_history(self, identity, *, limit=500, day=None):
+        if identity not in self.accounts:
+            return None
+        if self._db is not None:
+            if day:
+                rows = self._db.execute(
+                    "SELECT ts, trading_day, event, balance, available, margin, "
+                    "close_profit, position_profit, commission "
+                    "FROM account_history WHERE broker=? AND user_id=? AND trading_day=? ORDER BY id ASC",
+                    (*identity, day),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT ts, trading_day, event, balance, available, margin, "
+                    "close_profit, position_profit, commission "
+                    "FROM account_history WHERE broker=? AND user_id=? ORDER BY id ASC",
+                    identity,
+                ).fetchall()
+        else:
+            rows = list(self.accounts[identity].equity_history)
+            if day:
+                rows = [row for row in rows if row[1] == day]
+        if limit and limit >= 2 and len(rows) > limit:
+            step = (len(rows) - 1) / (limit - 1)
+            indices = [round(i * step) for i in range(limit - 1)] + [len(rows) - 1]
+            rows = [rows[idx] for idx in indices]
+        return rows
 
     @staticmethod
     def merge(position, size, basis, open_basis=None):
@@ -374,6 +491,7 @@ class Exchange:
                          order.offset, format(opposite, "f"), str(size), quote.time, self.day)
                 self.next_trade += 1
                 account.trades.append(trade)
+                self.record_equity(identity, "trade", force=True)
                 self.notify(identity, "TRADE", trade)
                 self.notify(identity, "ORDER", order.row())
 
@@ -404,6 +522,9 @@ class Exchange:
                 if name == symbol and position.volume and position.basis is None:
                     position.basis = quote.last
         self.match(symbol)
+        for identity, account in self.accounts.items():
+            if any(name == symbol and pos.volume for (name, _, _), pos in account.positions.items()):
+                self.record_equity(identity, "tick", force=False)
 
     def roll(self, day, *, from_replay=False):
         require(day > self.day, "1", "Trading day must move forward")
@@ -419,6 +540,7 @@ class Exchange:
             funds = account.funds(self)
             variation = funds[6] if self.market.mark_on_roll else ZERO
             account.settlements.append((self.day, *funds, variation))
+            self.record_equity(identity, "day_roll", force=True)
             account.pre_balance = funds[0]
             account.cash += variation
             positions = {}
@@ -452,14 +574,20 @@ class Exchange:
     @contextmanager
     def transaction(self, mutating):
         self.events.clear()
+        self._pending_history.clear()
         try:
             yield
             if mutating and self._db is not None:
                 self.persist()
+            else:
+                self._pending_history.clear()
         except Exception:
             self.events.clear()
+            self._pending_history.clear()
             if mutating and self._last_snapshot is not None:
                 self.restore(self._last_snapshot)
+                if self._db is not None:
+                    self._load_last_history_points(self._db)
             raise
 
     def snapshot(self):
@@ -520,10 +648,12 @@ class Exchange:
                                        "WHERE id=1 AND revision=?", (payload, self.revision))
             if updated.rowcount != 1:
                 raise sqlite3.OperationalError("Paper state changed in another server")
+            self._flush_history(self._db)
             self._db.execute("COMMIT")
         except Exception:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")
             raise
+        self._pending_history.clear()
         self.revision += 1
         self._last_snapshot = payload

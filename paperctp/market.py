@@ -11,6 +11,7 @@ import re
 MAX_INT = 2**31 - 1
 PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,8})?")
 SYMBOL = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+ACCOUNT_ID = re.compile(r"[A-Za-z0-9_.:@-]{1,80}")
 SPLIT_EXCHANGES = {"SHFE", "INE"}
 
 
@@ -107,6 +108,7 @@ class Market:
     instruments: dict = field(default_factory=DEFAULT_INSTRUMENTS.copy)
     quotes: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
+    accounts: dict = field(default_factory=dict)
     day: str | None = None
     starting_cash: Decimal = Decimal("1000000.00")
     mark_on_roll: bool = True
@@ -165,4 +167,16 @@ class Market:
                 if key in market.positions:
                     raise ValueError(f"Duplicate starting position: {symbol} {side}")
                 market.positions[key] = Position(size, basis=basis, open_basis=basis)
+        for row in data.get("accounts", []):
+            if not isinstance(row, dict):
+                raise ValueError("Account entry must be a JSON object")
+            broker, user = row["broker"], row["user"]
+            if (not isinstance(broker, str) or not isinstance(user, str)
+                    or not ACCOUNT_ID.fullmatch(broker) or not ACCOUNT_ID.fullmatch(user)):
+                raise ValueError(f"Invalid account identifier: {broker}/{user}")
+            key = (broker, user)
+            if key in market.accounts:
+                raise ValueError(f"Duplicate account: {broker}/{user}")
+            cash = nonnegative(row["starting_cash"]) if "starting_cash" in row else None
+            market.accounts[key] = cash
         return market

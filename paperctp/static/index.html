@@ -40,49 +40,53 @@
   <main class="container">
     <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
-    <section class="account-bar" id="account-bar" aria-label="账户选择">
-      <span class="bar-label">账户</span>
-      <div class="account-pills" id="account-pills"></div>
+    <section class="card selector-card" aria-label="已登记账户选择">
+      <div class="selector-row">
+        <div class="selector-left">
+          <label class="selector-label" for="account-select">选择账户</label>
+          <select id="account-select" class="account-select" disabled>
+            <option value="">暂无系统登记账户</option>
+          </select>
+          <span class="selector-count" id="account-count-badge">已登记 0 个账户</span>
+        </div>
+        <div class="selector-hint" id="selector-hint">无需关注当前是否在线，支持切换查看系统内任意已登记账户</div>
+      </div>
     </section>
 
     <div id="empty-accounts" class="card empty-state hidden">
-      <p class="empty-title">暂无已登录账户</p>
-      <p class="empty-desc">客户端完成 CTP 登录（<code>AUTH</code> → <code>LOGIN</code>）后，账户资金与持仓将自动出现在此处。下方仍可查看当前已配置的盘口行情。</p>
+      <p class="empty-title">系统尚未登记任何账户</p>
+      <p class="empty-desc">任意客户端完成一次 CTP 登录（<code>AUTH</code> → <code>LOGIN</code>），或在 <code>--market</code> JSON 中预配置 <code>accounts</code> 后，账户将持久化登记并可在此选择查看。</p>
     </div>
 
-    <section id="overview-section" class="card hidden">
-      <div class="section-head">
-        <h2>全部账户汇总</h2>
-        <span class="section-hint">点击任意账户查看详细持仓与当日记录</span>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>经纪商 / 账号</th>
-              <th class="num">动态权益</th>
-              <th class="num">可用资金</th>
-              <th class="num">风险度</th>
-              <th class="num">当日净盈亏</th>
-              <th class="num">持仓浮盈</th>
-              <th class="num">平仓盈亏</th>
-              <th class="num">手续费</th>
-              <th class="num">持仓 / 活动委托</th>
-            </tr>
-          </thead>
-          <tbody id="overview-tbody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <div id="account-detail" class="hidden">
+    <div id="account-detail" class="detail-stack hidden">
       <section class="card funds-section">
         <div class="section-head">
-          <h2>账户资金 <span id="detail-account-label" class="account-tag"></span></h2>
+          <h2>账户余额与资金 <span id="detail-account-label" class="account-tag"></span></h2>
           <span class="section-hint" id="mark-mode-hint"></span>
         </div>
         <div class="kpi-grid" id="kpi-grid"></div>
         <div class="secondary-strip" id="secondary-strip"></div>
+      </section>
+
+      <section class="card chart-section">
+        <div class="section-head">
+          <h2>资金净值曲线 <span id="chart-points-count" class="count-pill num">0 点</span></h2>
+          <div class="chart-controls">
+            <div class="segmented" role="group" aria-label="曲线指标">
+              <button type="button" class="seg-btn active" data-metric="balance">动态权益</button>
+              <button type="button" class="seg-btn" data-metric="available">可用资金</button>
+            </div>
+            <div class="segmented" role="group" aria-label="时间范围">
+              <button type="button" class="seg-btn active" data-scope="all">全部历史</button>
+              <button type="button" class="seg-btn" data-scope="today">仅当日</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart-stats" id="chart-stats"></div>
+        <div class="chart-body" id="chart-body">
+          <div class="chart-stage" id="chart-stage"></div>
+          <div class="chart-tooltip hidden" id="chart-tooltip"></div>
+        </div>
       </section>
 
       <section class="card positions-section">
@@ -119,33 +123,13 @@
 
     <section class="card activity-section">
       <div class="tabs" role="tablist">
-        <button type="button" class="tab active" data-tab="quotes" role="tab">当前盘口 <span class="tab-count num" id="tab-count-quotes">0</span></button>
-        <button type="button" class="tab" data-tab="orders" role="tab">当日委托 <span class="tab-count num" id="tab-count-orders">0</span></button>
+        <button type="button" class="tab active" data-tab="orders" role="tab">当日委托 <span class="tab-count num" id="tab-count-orders">0</span></button>
         <button type="button" class="tab" data-tab="trades" role="tab">当日成交 <span class="tab-count num" id="tab-count-trades">0</span></button>
+        <button type="button" class="tab" data-tab="quotes" role="tab">当前盘口 <span class="tab-count num" id="tab-count-quotes">0</span></button>
         <button type="button" class="tab" data-tab="settlements" role="tab">历史日结 <span class="tab-count num" id="tab-count-settlements">0</span></button>
       </div>
 
-      <div class="tab-panel" id="panel-quotes">
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>合约</th>
-                <th>交易所</th>
-                <th class="num">最新价</th>
-                <th class="num">买一价 / 量</th>
-                <th class="num">卖一价 / 量</th>
-                <th class="num">跌停 / 涨停</th>
-                <th class="num">乘数 / 最小变动</th>
-                <th class="num">快照时间</th>
-              </tr>
-            </thead>
-            <tbody id="quotes-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="tab-panel hidden" id="panel-orders">
+      <div class="tab-panel" id="panel-orders">
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -181,6 +165,26 @@
               </tr>
             </thead>
             <tbody id="trades-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-quotes">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>合约</th>
+                <th>交易所</th>
+                <th class="num">最新价</th>
+                <th class="num">买一价 / 量</th>
+                <th class="num">卖一价 / 量</th>
+                <th class="num">跌停 / 涨停</th>
+                <th class="num">乘数 / 最小变动</th>
+                <th class="num">快照时间</th>
+              </tr>
+            </thead>
+            <tbody id="quotes-tbody"></tbody>
           </table>
         </div>
       </div>

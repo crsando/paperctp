@@ -52,6 +52,13 @@ CONDITION_SYMBOLS = {
     "8": "<=",
 }
 
+HISTORY_EVENT_LABELS = {
+    "init": "开户基线",
+    "trade": "成交",
+    "tick": "行情盯市",
+    "day_roll": "日切结算",
+}
+
 
 def _fmt_money(value: Decimal) -> str:
     return format(value, ".2f")
@@ -233,8 +240,39 @@ def build_snapshot(exchange, server_stats) -> dict:
     }
 
 
+def _serialize_history_rows(rows) -> list[dict]:
+    return [
+        {
+            "ts": ts,
+            "trading_day": day,
+            "event": event,
+            "event_label": HISTORY_EVENT_LABELS.get(event, event),
+            "balance": balance,
+            "available": available,
+            "margin": margin,
+            "close_profit": close_profit,
+            "position_profit": position_profit,
+            "commission": commission,
+        }
+        for ts, day, event, balance, available, margin, close_profit, position_profit, commission in rows
+    ]
+
+
+def build_history(exchange, broker: str, user: str, *, limit: int = 500, day: str | None = None) -> dict | None:
+    """Build read-only historical equity series for one registered account."""
+    rows = exchange.get_equity_history((broker, user), limit=limit, day=day)
+    if rows is None:
+        return None
+    return {
+        "broker": broker,
+        "user": user,
+        "trading_day": exchange.day,
+        "points": _serialize_history_rows(rows),
+    }
+
+
 def build_activity(exchange, broker: str, user: str) -> dict | None:
-    """Build read-only intraday orders, trades, and historical settlements for one account."""
+    """Build read-only intraday orders, trades, historical settlements, and equity history."""
     account = exchange.accounts.get((broker, user))
     if account is None:
         return None
@@ -300,6 +338,7 @@ def build_activity(exchange, broker: str, user: str) -> dict | None:
             "variation": _fmt_money(variation),
         })
 
+    history_rows = exchange.get_equity_history((broker, user), limit=500) or []
     return {
         "broker": broker,
         "user": user,
@@ -307,6 +346,7 @@ def build_activity(exchange, broker: str, user: str) -> dict | None:
         "orders": orders,
         "trades": trades,
         "settlements": settlements,
+        "history": _serialize_history_rows(history_rows),
     }
 
 
@@ -348,9 +388,30 @@ def create_web_app(exchange, server_stats) -> web.Application:
             )
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
+    async def history(request: web.Request) -> web.Response:
+        broker = request.match_info["broker"]
+        user = request.match_info["user"]
+        day = request.query.get("day") or None
+        raw_limit = request.query.get("limit")
+        limit = 500
+        if raw_limit:
+            try:
+                limit = max(2, min(int(raw_limit), 5000))
+            except ValueError:
+                return web.json_response({"error": "Invalid limit parameter"}, status=400)
+        payload = build_history(exchange, broker, user, limit=limit, day=day)
+        if payload is None:
+            return web.json_response(
+                {"error": f"Account not found: {broker}/{user}"},
+                status=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/", index)
     app.router.add_get("/api/snapshot", snapshot)
     app.router.add_get("/api/accounts/{broker}/{user}/activity", activity)
+    app.router.add_get("/api/accounts/{broker}/{user}/history", history)
     app.router.add_static("/static", STATIC_DIR)
     return app
 
