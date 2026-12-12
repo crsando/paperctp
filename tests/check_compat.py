@@ -64,7 +64,7 @@ async def check(libdir, trader):
             port = server.sockets[0].getsockname()[1]
             profile.write_text(f'''return {{ trader = {{ paper = {{
     front_addr = "tcp://127.0.0.1:{port}", broker = "9999", user = "paper", pass = "paper",
-    app_id = "paper", auth_code = "0000000000000000", production = false, ctp_ver = "paperctp",
+    app_id = "paper", auth_code = "0000000000000000", production = false, provider = "paperctp",
 }} }} }}
 ''', encoding="ascii")
             await run_lua(PROJECT / "tests" / "check_compat.lua", str(port), "--replay", env=env, cwd=work)

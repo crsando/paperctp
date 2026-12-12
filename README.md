@@ -17,15 +17,26 @@ pyproject.toml     uv 项目配置与 CLI 入口（paperctp / paperctp-ctl）
 Makefile           统一构建、安装与测试入口
 ```
 
-## 与 `ctp.luajit` 的搭配方式
+## 与 `ctp.luajit` 的搭配与安装布局
 
-`ctp.luajit` 通过 `dlopen` 按 `ctp_ver` 动态加载对应的 Trader Provider 库，业务代码、模板与 `libctpc` 均无需修改：
+`ctp.luajit` 在编译期固定一套 CTP SDK 版本（macOS `6.7.13` / Linux `6.7.10`），运行时通过账号里的 `provider` 字段按 `dlopen` 动态切换底层 Trader 实现，业务代码、模板与 `libctpc` 均无需修改：
 
-- **定位分工**：`paperctp` 只负责按版本号兼容 CTP Trader API（macOS 6.7.13 / Linux 6.7.10），通过 `compat/tools/gen_autostub.py` 从 `ctp.luajit/lib/<CTP_VER>/ThostFtdcTraderApi.h` 自动生成虚表桩，确保与对应版本 `libctpc` 的 ABI 严格对齐。
+- **定位分工**：`paperctp` 只负责按编译期固定的 CTP 版本兼容 Trader API，通过 `compat/tools/gen_autostub.py` 从 `ctp.luajit/lib/<CTP_VER>/ThostFtdcTraderApi.h` 自动生成虚表桩，确保与同版本 `libctpc` 的 ABI 严格对齐。
+- **开发目录与安装目录分离**：
+  - **开发目录**（`ctp.luajit/build/<CTP_VER>/` 与 `paperctp/compat/build/`）：仅用于本地开发与 `make test`，互不拷贝产物，测试时通过 `CTPC_LIBDIR` 和 `CTPC_PROVIDER_PAPERCTP` 显式指向构建目录。
+  - **系统安装目录**（默认 `PREFIX=/usr/local`）：
+    ```text
+    /usr/local/lib/ctp.luajit/
+    ├── libctpc.dylib (Linux: libctpc.so)
+    ├── cdefs.lua
+    └── provider/
+        ├── ctp/             # ctp.luajit 安装：官方 md / trader 动态库
+        └── paperctp/        # paperctp 安装：模拟 trader 动态库（不含 md）
+    ```
+    > `paperctp` 只提供 Trader 库，因此 `accounts.lua` 中仅 `trader` 配置 `provider = "paperctp"`，`collector` 保持默认（`provider = "ctp"`）。以后若升级 `ctp.luajit` 编译所用的 CTP SDK 版本，记得同步重新编译并安装 `paperctp`。
 - **Provider 查找顺序**（由 `ctp.luajit/lua/ctp/init.lua` 决定）：
-  1. 环境变量 `CTPC_PROVIDER_PAPERCTP`（推荐开发时直接指向 `compat/build/...`，避免 `ctp.luajit` 执行 `make clean` 清掉 `build/` 下的安装副本）；
-  2. 环境变量 `CTPC_PROVIDER_DIR` 下的 `paperctp/`；
-  3. `<CTPC_LIBDIR>/providers/paperctp/`（`make install` 默认安装位置）。
+  1. 环境变量 `CTPC_PROVIDER_<PROVIDER>`（如 `CTPC_PROVIDER_PAPERCTP`，用于开发/测试单次覆盖）；
+  2. `<LIBDIR>/provider/<provider>/`（标准安装路径，如 `/usr/local/lib/ctp.luajit/provider/paperctp/`）。
 - **账号配置示例**（`~/.ctp.luajit/accounts.lua`）：
 
 ```lua
@@ -39,13 +50,13 @@ return {
             app_id = "paper",
             auth_code = "0000000000000000",
             production = false,
-            ctp_ver = "paperctp", -- 也可写精确版本如 "paperctp-6.7.13" / "paperctp-6.7.10"
+            provider = "paperctp", -- 实盘为 "ctp"（默认可省略）
         },
     },
 }
 ```
 
-建议使用独立的 `CTPC_FLOW_DIR`。切回实盘时只需切换到未设置 `ctp_ver`（或设为 `"ctp"`）的实盘账号。
+建议使用独立的 `CTPC_FLOW_DIR`。切回实盘时只需切换到未设置 `provider`（或设为 `"ctp"`）的实盘账号。
 
 ## 快速启动（uv）
 
@@ -167,17 +178,18 @@ uv run paperctp-ctl --host 192.168.5.10 status --json
 在根目录执行：
 
 ```sh
-make sync       # 初始化/同步 uv 虚拟环境
-make            # 构建当前平台的 compat 模拟 Trader 动态库（支持 DEBUG=1 SANITIZE=1）
-make test       # 运行 Python 单元测试、macOS/Linux C++ 语法检查和 ctp.luajit 联调验收
-make test-py    # 仅运行 Python 单元与运维测试
-make test-compat # 运行 ctp.luajit 端到端验收
-make install    # 安装 compat 动态库到 ../ctp.luajit/build/.../providers/paperctp/
-make clean      # 清理构建产物
+make sync           # 初始化/同步 uv 虚拟环境
+make                # 构建当前平台的 compat 模拟 Trader 动态库（支持 DEBUG=1 SANITIZE=1）
+make test           # 运行 Python 单元测试、macOS/Linux C++ 语法检查和 ctp.luajit 联调验收
+make test-py        # 仅运行 Python 单元与运维测试
+make test-compat    # 运行 ctp.luajit 端到端验收（使用开发构建目录）
+sudo make install   # 安装到 /usr/local/lib/ctp.luajit/provider/paperctp/（支持 PREFIX / DESTDIR）
+sudo make uninstall # 卸载已安装的 provider/paperctp 目录
+make clean          # 清理构建产物
 ```
 
-- macOS arm64 产物：`compat/build/thosttraderapi_se.framework`（CTP 6.7.13 ABI）。
-- Linux x86-64 产物：`compat/build/libthosttraderapi_se.so`（CTP 6.7.10 ABI）。
+- macOS arm64：构建产物在 `compat/build/thosttraderapi_se.framework`，安装至 `/usr/local/lib/ctp.luajit/provider/paperctp/thosttraderapi_se.framework`（CTP 6.7.13 ABI）。
+- Linux x86-64：构建产物在 `compat/build/libthosttraderapi_se.so`，安装至 `/usr/local/lib/ctp.luajit/provider/paperctp/libthosttraderapi_se.so`（CTP 6.7.10 ABI）。
 
 ## 原厂协议探针（归档）
 

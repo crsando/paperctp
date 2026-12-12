@@ -6,7 +6,7 @@ DEFAULT_TRADER := $(if $(filter Darwin:arm64,$(HOST)),compat/build/thosttraderap
 LIBDIR ?= $(DEFAULT_LIBDIR)
 TRADER ?= $(DEFAULT_TRADER)
 
-.PHONY: all build install sync test test-py test-compat test-probe syntax clean help
+.PHONY: all build install uninstall sync test test-py test-compat test-probe syntax clean help
 
 all: build
 
@@ -18,6 +18,9 @@ build:
 
 install:
 	$(MAKE) -C compat install
+
+uninstall:
+	$(MAKE) -C compat uninstall
 
 test: test-py syntax test-compat
 
@@ -41,7 +44,8 @@ help:
 	@printf '%s\n' \
 	  'make / make build        Build the compat Trader library' \
 	  'make sync                Create or update the uv virtual environment' \
-	  'make install             Install the compat Trader library into ctp.luajit' \
+	  'make install             Install compat Trader to $$(PREFIX)/lib/ctp.luajit/provider/paperctp/' \
+	  'make uninstall           Remove installed compat Trader library' \
 	  'make test                Run Python unit tests, C++ syntax checks, and compat E2E tests' \
 	  'make test-py             Run Python simulator unit tests only' \
 	  'make test-compat         Run ctp.luajit compat integration tests' \

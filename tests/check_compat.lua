@@ -15,7 +15,7 @@ local config = {
     app_id = "paper",
     auth_code = "0000000000000000",
     production = false,
-    ctp_ver = "paperctp-" .. ctp.abi_version,
+    provider = "paperctp",
 }
 local trader = ctp.new_trader(config)
 assert(trader:start())

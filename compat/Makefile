@@ -26,11 +26,11 @@ MAC_FLAGS := -arch arm64 -DPAPERCTP_MAC_SDK -isystem $(MAC_SDK) -I$(MAC_GEN)
 LINUX_FLAGS := -DPAPERCTP_LINUX_SDK -isystem $(LINUX_SDK) -I$(LINUX_GEN)
 SOURCES := src/trader.cpp
 HOST := $(shell uname -s):$(shell uname -m)
-DEFAULT_LIBDIR := $(if $(filter Darwin:arm64,$(HOST)),../../ctp.luajit/build/ctp-6.7.13-macos,../../ctp.luajit/build/ctp-6.7.10)
-LIBDIR ?= $(DEFAULT_LIBDIR)
-PROVIDER_DIR = $(LIBDIR)/providers/paperctp
+PREFIX ?= /usr/local
+DESTDIR ?=
+INSTALL_DIR = $(DESTDIR)$(PREFIX)/lib/ctp.luajit/provider/paperctp
 
-.PHONY: all mac linux install syntax syntax-mac syntax-linux clean
+.PHONY: all mac linux install uninstall syntax syntax-mac syntax-linux clean
 all: $(if $(filter Darwin:arm64,$(HOST)),mac,$(if $(filter Linux:x86_64,$(HOST)),linux))
 	$(if $(filter Darwin:arm64 Linux:x86_64,$(HOST)),,$(error Unsupported platform $(HOST)))
 
@@ -39,13 +39,19 @@ linux: $(LINUX_LIBRARY)
 syntax: syntax-mac syntax-linux
 
 install: all
-	mkdir -p "$(PROVIDER_DIR)"
+	install -d -m 0755 "$(INSTALL_DIR)"
 ifeq ($(HOST),Darwin:arm64)
-	rm -rf "$(PROVIDER_DIR)/thosttraderapi_se.framework"
-	cp -R "$(FRAMEWORK)" "$(PROVIDER_DIR)/"
+	rm -rf "$(INSTALL_DIR)/thosttraderapi_se.framework"
+	cp -R "$(FRAMEWORK)" "$(INSTALL_DIR)/"
+	codesign -v "$(INSTALL_DIR)/thosttraderapi_se.framework/Versions/A/thosttraderapi_se"
 else ifeq ($(HOST),Linux:x86_64)
-	install -m 0755 "$(LINUX_LIBRARY)" "$(PROVIDER_DIR)/"
+	install -m 0755 "$(LINUX_LIBRARY)" "$(INSTALL_DIR)/"
 endif
+
+uninstall:
+	rm -rf "$(INSTALL_DIR)"
+	-rmdir "$(DESTDIR)$(PREFIX)/lib/ctp.luajit/provider" 2>/dev/null || true
+	-rmdir "$(DESTDIR)$(PREFIX)/lib/ctp.luajit" 2>/dev/null || true
 
 $(MAC_GEN)/autostub.h: $(MAC_SDK)/ThostFtdcTraderApi.h tools/gen_autostub.py
 	mkdir -p $(@D)
