@@ -14,7 +14,6 @@ ExecStart=%h/src/paperctp/.venv/bin/paperctp \
     --host 0.0.0.0 \
     --port 18614 \
     --web-port 18615 \
-    --market %h/src/paperctp/fixtures/demo_market.json \
     --questdb http://192.168.5.18:9000 \
     --state %h/.local/share/paperctp/paper.sqlite
 Restart=on-failure

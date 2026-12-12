@@ -171,8 +171,17 @@ local ok, err = pcall(function ()
 
     local book = order_book.new()
     book:on_login(login.FrontID, login.SessionID, login.TradingDay)
-    local id = assert(trader:order_insert("rb2701", 3500, 1, "0"))
-    local _, resting = wait_two_stage(book, id.OrderRef, "3")
+    -- Place a conditional limit order so it stays working for cancel validation tests.
+    local rest_ref = assert(trader:next_order_ref())
+    local rest_req = assert(trader:req("OrderInsert", {
+        InstrumentID = "rb2701", OrderRef = rest_ref, Direction = ctp.THOST_FTDC_D_Buy,
+        CombOffsetFlag = "0", CombHedgeFlag = "1", VolumeTotalOriginal = 1,
+        LimitPrice = 3500, StopPrice = 3600, OrderPriceType = ctp.THOST_FTDC_OPT_LimitPrice,
+        TimeCondition = ctp.THOST_FTDC_TC_GFD, VolumeCondition = ctp.THOST_FTDC_VC_AV,
+        ContingentCondition = ctp.THOST_FTDC_CC_LastPriceGreaterThanStopPrice,
+    }))
+    assert(rest_req > 0)
+    local _, resting = wait_two_stage(book, rest_ref, "b")
     assert(resting.SessionID == login.SessionID and resting.FrontID == login.FrontID)
     assert(resting.VolumeTotalOriginal == 1)
 
@@ -232,25 +241,32 @@ local ok, err = pcall(function ()
         return updated
     end
 
-    local partial = fill("rb2701", 3502, 3, "0", 3501, 2, "1")
-    assert(partial.VolumeTotal == 1 and trader:order_cancel(partial) > 0)
-    local canceled = wait_for("OnRtnOrder").field
-    assert(canceled.OrderSysID == partial.OrderSysID and canceled.OrderStatus == string.byte("5"))
-    assert(canceled.VolumeTraded == 2)
+    -- Immediate limit orders fill full volume at their specified limit price, ignoring ask_volume=2.
+    local opened = fill("rb2701", 3502, 3, "0", 3502, 3, "0")
     local by_symbol = {InstrumentID = "rb2701"}
     positions = query("QryInvestorPosition", by_symbol)
-    assert(#positions == 2 and positions[1].TodayPosition == 2 and positions[2].YdPosition == 2)
-    fill("rb2701", 3499, -2, "3", 3500, 2, "0")
+    assert(#positions == 2 and positions[1].TodayPosition == 3 and positions[2].YdPosition == 2)
+    fill("rb2701", 3499, -3, "3", 3499, 3, "0")
     positions = query("QryInvestorPosition", by_symbol)
     assert(#positions == 1 and positions[1].PositionDate == ctp.THOST_FTDC_PSD_History)
     assert(positions[1].PosiDirection == ctp.THOST_FTDC_PD_Long and positions[1].Position == 2)
     local orders, trades = query("QryOrder", by_symbol), query("QryTrade", by_symbol)
-    assert(#orders == 3 and orders[2].OrderSysID == partial.OrderSysID and orders[2].VolumeTraded == 2)
-    assert(orders[2].OrderStatus == string.byte("5") and orders[3].OrderStatus == string.byte("0"))
-    assert(#trades == 2 and trades[1].OrderSysID == partial.OrderSysID and trades[2].Volume == 2)
+    assert(#orders == 3 and orders[2].OrderSysID == opened.OrderSysID and orders[2].VolumeTraded == 3)
+    assert(orders[2].OrderStatus == string.byte("0") and orders[3].OrderStatus == string.byte("0"))
+    assert(#trades == 2 and trades[1].OrderSysID == opened.OrderSysID and trades[2].Volume == 3)
     assert(trades[1].TradeID ~= trades[2].TradeID and trades[2].OffsetFlag == ctp.THOST_FTDC_OF_CloseToday)
 
-    local close = fill("m2701", 2901, 3, "1", 2901, 2, "1")
+    -- Close 2 of 3 short m2701 immediately at 2901, then freeze the last 1 lot with a conditional close.
+    fill("m2701", 2901, 2, "1", 2901, 2, "0")
+    local cond_close_ref = assert(trader:next_order_ref())
+    assert(trader:req("OrderInsert", {
+        InstrumentID = "m2701", OrderRef = cond_close_ref, Direction = ctp.THOST_FTDC_D_Buy,
+        CombOffsetFlag = "1", CombHedgeFlag = "1", VolumeTotalOriginal = 1,
+        LimitPrice = 2901, StopPrice = 3000, OrderPriceType = ctp.THOST_FTDC_OPT_LimitPrice,
+        TimeCondition = ctp.THOST_FTDC_TC_GFD, VolumeCondition = ctp.THOST_FTDC_VC_AV,
+        ContingentCondition = ctp.THOST_FTDC_CC_LastPriceGreaterThanStopPrice,
+    }) > 0)
+    local _, close = wait_two_stage(book, cond_close_ref, "b")
     by_symbol = {InstrumentID = "m2701"}
     positions = query("QryInvestorPosition", by_symbol)
     assert(#positions == 1 and positions[1].Position == 1 and positions[1].LongFrozen == 1)
@@ -261,7 +277,7 @@ local ok, err = pcall(function ()
     wait_for("OnRtnOrder")
     positions = query("QryInvestorPosition", by_symbol)
     assert(#positions == 1 and positions[1].Position == 1 and positions[1].LongFrozen == 0)
-    print("CTP partial and full fills, close reservations, cancellation, and filtered order/trade queries confirmed")
+    print("CTP immediate limit fills, close reservations, cancellation, and filtered order/trade queries confirmed")
     if arg[2] ~= "--replay" then return end
 
     local stop_ref = assert(trader:next_order_ref())
@@ -276,29 +292,23 @@ local ok, err = pcall(function ()
     assert(stop_request > 0)
     local _, stop = wait_two_stage(book, stop_ref, "b")
     assert(stop.StopPrice == 3900.4 and stop.ContingentCondition == condition)
-    local index = assert(trader:order_insert("IF2701", 3900.4, 2, "0"))
-    local _, pending = wait_two_stage(book, index.OrderRef, "3")
-    assert(pending.VolumeTraded == 0)
-    local first_trade
-    for tick, price in ipairs({3900.2, 3900.4}) do
-        step(tick, login.TradingDay)
-        if tick == 2 then
-            local triggered = wait_for("OnRtnOrder").field
-            assert(triggered.OrderRef == stop_ref and triggered.OrderStatus == string.byte("3"))
-        end
-        local trade = wait_for("OnRtnTrade").field
-        local update = wait_for("OnRtnOrder").field
-        assert(trade.OrderSysID == pending.OrderSysID and trade.Volume == 1 and trade.Price == price)
-        assert(trade.TradingDay == login.TradingDay and trade.TradeID ~= first_trade)
-        assert(update.OrderRef == index.OrderRef and update.VolumeTraded == tick)
-        assert(update.OrderStatus == string.byte(tick == 1 and "1" or "0"))
-        first_trade = trade.TradeID
-    end
-    assert(wait_for("OnRtnTrade").field.OrderRef == stop_ref)
+    local index = assert(trader:order_insert("IF2701", 3900.2, 2, "0"))
+    local _, idx_acc = wait_two_stage(book, index.OrderRef, "3")
+    local idx_trade = wait_for("OnRtnTrade").field
+    local idx_done = wait_for("OnRtnOrder").field
+    assert(idx_trade.OrderSysID == idx_acc.OrderSysID and idx_trade.Volume == 2 and idx_trade.Price == 3900.2)
+    assert(idx_done.OrderStatus == string.byte("0") and idx_done.VolumeTraded == 2)
+    assert(book:on_rtn_trade(idx_trade) and book:on_rtn_order(idx_done))
+    step(1, login.TradingDay)
+    step(2, login.TradingDay)
+    local triggered = wait_for("OnRtnOrder").field
+    assert(triggered.OrderRef == stop_ref and triggered.OrderStatus == string.byte("3"))
+    local stop_trade = wait_for("OnRtnTrade").field
+    assert(stop_trade.OrderRef == stop_ref and stop_trade.Price == 3900.4 and stop_trade.Volume == 1)
     assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("0"))
     local marked = assert(query("QryTradingAccount")[1])
     assert(marked.CurrMargin > 0 and marked.FrozenMargin == 0 and marked.PositionProfit > 0)
-    print("CTP received two asynchronous replay fills and a last-price trigger, then queried marked equity and margin")
+    print("CTP received immediate limit fill and asynchronous conditional trigger fill, then queried marked equity and margin")
 
     trader:stop()
     trader = ctp.new_trader(config)
@@ -321,32 +331,40 @@ local ok, err = pcall(function ()
             ffi.C.usleep(10000)
         end
     end
-    assert(settled and replayed_orders == 6 and replayed_trades == 6,
-        string.format("expected 6 orders and 6 trades replayed, got %d/%d", replayed_orders, replayed_trades))
+    assert(settled and replayed_orders == 7 and replayed_trades == 5,
+        string.format("expected 7 orders and 5 trades replayed, got %d/%d", replayed_orders, replayed_trades))
     assert(reconnected.SessionID ~= login.SessionID and tonumber(reconnected.MaxOrderRef) == tonumber(index.OrderRef))
     local filter = { InstrumentID = "IF2701" }
     local recovered = query("QryOrder", filter)
     assert(#recovered == 2 and recovered[1].StopPrice == 3900.4)
     local previous = recovered[2]
     assert(previous.SessionID == login.SessionID and previous.OrderRef == index.OrderRef and previous.VolumeTraded == 2)
-    assert(#query("QryTrade", filter) == 3 and query("QryInvestorPosition", filter)[1].Position == 3)
+    assert(#query("QryTrade", filter) == 2 and query("QryInvestorPosition", filter)[1].Position == 3)
 
+    -- LastPrice IOC fills full 2 lots at quote.last (3900.4), ignoring ask_volume.
     local ioc = assert(trader:order_insert("IF2701", 0, 2, "0"))
     assert(tonumber(ioc.OrderRef) > tonumber(index.OrderRef))
     local _, accepted = wait_two_stage(book, ioc.OrderRef, "3")
     assert(accepted.OrderPriceType == ctp.THOST_FTDC_OPT_LastPrice and accepted.TimeCondition == ctp.THOST_FTDC_TC_IOC)
     local trade = wait_for("OnRtnTrade").field
-    assert(trade.OrderRef == ioc.OrderRef and trade.Volume == 1 and trade.Price == 3900.4)
-    assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("1"))
-    assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("2"))
-    print("CTP reconnect replayed private stream, recovered history, and LastPrice IOC expired the unfilled lot")
+    assert(trade.OrderRef == ioc.OrderRef and trade.Volume == 2 and trade.Price == 3900.4)
+    assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("0"))
+    print("CTP reconnect replayed private stream, recovered history, and LastPrice IOC filled full volume")
 
-    local gfd = assert(trader:order_insert("IF2701", 3900, 1, "0"))
-    wait_two_stage(book, gfd.OrderRef, "3")
+    -- Conditional order expires cleanly on day roll.
+    local gfd_ref = assert(trader:next_order_ref())
+    assert(trader:req("OrderInsert", {
+        InstrumentID = "IF2701", OrderRef = gfd_ref, Direction = ctp.THOST_FTDC_D_Buy,
+        CombOffsetFlag = "0", CombHedgeFlag = "1", VolumeTotalOriginal = 1,
+        LimitPrice = 3900, StopPrice = 4000, OrderPriceType = ctp.THOST_FTDC_OPT_LimitPrice,
+        TimeCondition = ctp.THOST_FTDC_TC_GFD, VolumeCondition = ctp.THOST_FTDC_VC_AV,
+        ContingentCondition = ctp.THOST_FTDC_CC_LastPriceGreaterThanStopPrice,
+    }) > 0)
+    wait_two_stage(book, gfd_ref, "b")
     local next_day = "20270105"
     step(3, next_day)
     local expired = wait_for("OnRtnOrder").field
-    assert(expired.OrderRef == gfd.OrderRef and expired.OrderStatus == string.byte("5"))
+    assert(expired.OrderRef == gfd_ref and expired.OrderStatus == string.byte("5"))
     assert(expired.TradingDay == login.TradingDay)
     local settled_acct = assert(query("QryTradingAccount")[1])
     assert(settled_acct.TradingDay == next_day and settled_acct.PositionProfit == 0 and settled_acct.FrozenMargin == 0)

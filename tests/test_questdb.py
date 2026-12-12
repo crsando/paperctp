@@ -242,24 +242,43 @@ class QuestDBIntegrationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(depth[5], "3600")   # bid
                     self.assertEqual(depth[6], "0")      # ask missing -> "0"
 
-                    # Market BUY on rb2610 (ask is None) must reject cleanly with code 5
-                    err = await send_cmd(
-                        reader, writer, "INSERT", "5", "rb2610", "1", "0", "0", "0", "1",
+                    # Market BUY on single-sided rb2610 (ask is None) falls back to last=3600 and ignores ask_volume=0
+                    mkt_sub = await send_cmd(
+                        reader, writer, "INSERT", "5", "rb2610", "1", "0", "0", "0", "2",
                         "1", "1", "1", "1", "0",
                     )
-                    self.assertEqual(err[0], "ERROR")
-                    self.assertEqual(err[3], "5")
+                    self.assertEqual(mkt_sub[0], "ORDER")
+                    mkt_acc = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    mkt_trd = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    mkt_done = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    self.assertEqual(mkt_acc[11], "3")
+                    self.assertEqual((mkt_trd[0], mkt_trd[1], mkt_trd[8], mkt_trd[9]), ("TRADE", "rb2610", "3600", "2"))
+                    self.assertEqual(mkt_done[11], "0")
 
-                    # Place resting limit BUY on IM2703 @ 7199.0 (below ask 7200.6)
-                    ack = await send_cmd(
+                    # Immediate limit BUY on IM2703 fills immediately at specified limit 7199.0 without depleting ask_volume
+                    lim_sub = await send_cmd(
                         reader, writer, "INSERT", "6", "IM2703", "2", "0", "0", "7199.0", "2",
+                    )
+                    self.assertEqual(lim_sub[0], "ORDER")
+                    lim_acc = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    lim_trd = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    lim_done = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    self.assertEqual(lim_acc[11], "3")
+                    self.assertEqual((lim_trd[0], lim_trd[1], lim_trd[8], lim_trd[9]), ("TRADE", "IM2703", "7199.0", "2"))
+                    self.assertEqual(lim_done[11], "0")
+                    self.assertEqual(server.exchange.quotes["IM2703"].ask_volume, 10)  # depth untouched
+
+                    # Place conditional limit BUY on IM2703 (trigger when last <= 7199.0)
+                    ack = await send_cmd(
+                        reader, writer, "INSERT", "7", "IM2703", "3", "0", "0", "7199.0", "1",
+                        "2", "3", "1", "8", "7199.0",
                     )
                     self.assertEqual(ack[0], "ORDER")
                     accepted = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
                     self.assertEqual(accepted[0], "ORDER")
-                    self.assertEqual(accepted[11], "3")  # resting NoTradeQueueing
+                    self.assertEqual(accepted[11], "b")  # dormant conditional order
 
-                    # Push a new crossing tick into MockQuestDB and trigger poll_once()
+                    # Push a new tick into MockQuestDB with last=7198.6 (<= 7199.0) and trigger poll_once()
                     self.qdb.ticks.append([
                         "IM2703", "20261211", 7198.6, 7198.4, 12, 7198.8, 5,
                         "2026-12-11T06:55:01.000000Z", "2026-12-11T06:55:01.050000Z",
@@ -272,13 +291,15 @@ class QuestDBIntegrationTest(unittest.IsolatedAsyncioTestCase):
                     applied = await server.questdb.poll_once()
                     self.assertEqual(applied, 2)
 
-                    # Connected TCP client should immediately receive TRADE and ORDER (AllTraded)
+                    # Connected TCP client receives triggered ORDER("3"), TRADE @ 7199.0, and ORDER("0")
+                    trig = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
                     msg1 = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
                     msg2 = (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode().strip().split("\t")
+                    self.assertEqual((trig[0], trig[11]), ("ORDER", "3"))
                     self.assertEqual(msg1[0], "TRADE")
                     self.assertEqual(msg1[1], "IM2703")
-                    self.assertEqual(msg1[8], "7198.8")
-                    self.assertEqual(msg1[9], "2")
+                    self.assertEqual(msg1[8], "7199.0")
+                    self.assertEqual(msg1[9], "1")
                     self.assertEqual(msg2[0], "ORDER")
                     self.assertEqual(msg2[11], "0")  # AllTraded
 

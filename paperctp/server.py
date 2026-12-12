@@ -298,12 +298,15 @@ class Session:
             limit = Decimal(price)
             require(limit % instrument.tick == 0, "1", "Limit price is off tick")
             require(not quote or quote.lower <= limit <= quote.upper, "1", "Limit price outside daily limits")
-            risk_price = quote.upper if quote and direction == "1" else limit
+            risk_price = limit
         else:
             require(PRICE.fullmatch(price) and Decimal(price) == 0, "1", "Market/last-price order price must be zero")
             require(quote is not None, "5", "No market data configured")
-            risk_price = quote.ask if direction == "0" else quote.bid
-            require(risk_price is not None, "5", "No opposite quote available")
+            if price_type == "1":
+                opposite = quote.ask if direction == "0" else quote.bid
+                risk_price = opposite if opposite is not None else quote.last
+            else:
+                risk_price = quote.last
 
         order = Order(symbol, instrument.exchange, ref, str(exchange.next_system), direction, offset,
                       price, int(volume), id_, quote.time if quote else clock_time(), exchange.day,

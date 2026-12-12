@@ -95,7 +95,7 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
                     rejected = (await asyncio.wait_for(reader.readline(), 2)).decode("ascii").strip().split("\t")
                     self.assertEqual(rejected[:4], ["ERROR", "1", "STATUS", "2"])
 
-                    # Log in and place one resting order so metrics are non-zero.
+                    # Log in and place one conditional resting order so metrics are non-zero.
                     for line in (
                         "HELLO\t3\n",
                         "AUTH\t1\t9999\tpaper\tapp\n",
@@ -105,7 +105,7 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
                         writer.write(line.encode("ascii"))
                         await writer.drain()
                         await asyncio.wait_for(reader.readline(), 2)
-                    writer.write(b"INSERT\t4\trb2701\t1\t0\t0\t3500\t1\n")
+                    writer.write(b"INSERT\t4\trb2701\t1\t0\t0\t3500\t1\t2\t3\t1\t5\t3600\n")
                     await writer.drain()
                     # Two-stage ORDER: submitted (stage 1) + accepted (stage 2).
                     await asyncio.wait_for(reader.readline(), 2)

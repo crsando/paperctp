@@ -72,18 +72,20 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(resp.status, 405)
                         self.assertEqual(resp.headers.get("Allow"), "GET, HEAD")
 
-                # Log in two accounts, place orders with fills and frozen lots, then inject a mark tick.
+                # Log in two accounts, place orders with fills and frozen conditional close, then inject a mark tick.
                 await self._send_lines(tcp_port, [
                     "HELLO\t3",
                     "AUTH\t1\t9999\talice\tapp",
                     "LOGIN\t2\t9999\talice",
                     "SETTLE\t3\t9999\talice",
-                    # Buy 3 rb2701 @3502 -> fills 2 @3501, 1 rests active.
-                    "INSERT\t4\trb2701\t1\t0\t0\t3502\t3",
-                    # Close 3 m2701 @2901 -> fills 2 @2901, 1 rests with frozen=1.
-                    "INSERT\t5\tm2701\t2\t0\t1\t2901\t3",
+                    # Buy 2 rb2701 @3502 -> immediately fills 2 @3502.
+                    "INSERT\t4\trb2701\t1\t0\t0\t3502\t2",
+                    # Close 2 m2701 @2901 -> immediately fills 2 @2901.
+                    "INSERT\t5\tm2701\t2\t0\t1\t2901\t2",
+                    # Conditional close 1 m2701 @2901 when last > 3000 -> rests active with frozen=1.
+                    "INSERT\t6\tm2701\t3\t0\t1\t2901\t1\t2\t3\t1\t5\t3000",
                     # Push rb2701 mark up to 3510 so long positions show positive PnL.
-                    "TICK\t6\t20270104\trb2701\t3509\t3511\t3510\t3300\t3700\t5\t5\t09:35:00",
+                    "TICK\t7\t20270104\trb2701\t3509\t3511\t3510\t3300\t3700\t5\t5\t09:35:00",
                 ])
                 await self._send_lines(tcp_port, [
                     "HELLO\t3",
@@ -99,8 +101,8 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([(a["broker"], a["user"]) for a in snap["accounts"]],
                                      [("1080", "bob"), ("9999", "alice")])
                     alice = snap["accounts"][1]
-                    self.assertEqual(alice["counts"]["active_orders"], 2)
-                    self.assertEqual(alice["counts"]["orders"], 2)
+                    self.assertEqual(alice["counts"]["active_orders"], 1)
+                    self.assertEqual(alice["counts"]["orders"], 3)
                     self.assertEqual(alice["counts"]["trades"], 2)
                     self.assertGreater(Decimal(alice["funds"]["position_profit"]), 0)
                     self.assertGreater(Decimal(alice["funds"]["risk_ratio_pct"]), 0)
@@ -111,9 +113,9 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(("rb2701", "yesterday"), pos_by_key)
                     self.assertIn(("m2701", "combined"), pos_by_key)
                     self.assertEqual(pos_by_key[("rb2701", "today")]["volume"], 2)
-                    self.assertEqual(pos_by_key[("rb2701", "today")]["basis"], "3501.00")
+                    self.assertEqual(pos_by_key[("rb2701", "today")]["basis"], "3502.00")
                     self.assertEqual(pos_by_key[("rb2701", "today")]["mark"], "3510")
-                    self.assertEqual(pos_by_key[("rb2701", "today")]["position_profit"], "180.00")
+                    self.assertEqual(pos_by_key[("rb2701", "today")]["position_profit"], "160.00")
                     self.assertEqual(pos_by_key[("m2701", "combined")]["frozen"], 1)
                     self.assertEqual(pos_by_key[("m2701", "combined")]["closable"], 0)
 
@@ -121,9 +123,9 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 async with http.get(f"{base_url}/api/accounts/9999/alice/activity") as resp:
                     self.assertEqual(resp.status, 200)
                     act = await resp.json()
-                    self.assertEqual(len(act["orders"]), 2)
+                    self.assertEqual(len(act["orders"]), 3)
                     self.assertEqual(act["orders"][0]["symbol"], "m2701")
-                    self.assertEqual(act["orders"][0]["status_label"], "部成挂单")
+                    self.assertEqual(act["orders"][0]["status_label"], "条件未触发")
                     self.assertTrue(act["orders"][0]["is_live"])
                     self.assertEqual(len(act["trades"]), 2)
                     self.assertEqual(act["settlements"], [])

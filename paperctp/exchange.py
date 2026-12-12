@@ -460,59 +460,55 @@ class Exchange:
                 del self.active_orders[order.symbol]
 
     def match(self, symbol):
-        quote = self.quotes.get(symbol)
-        if quote is None or symbol not in self.active_orders:
-            return
-        instrument = self.instruments[symbol]
-        self.activate_conditions(symbol, quote.last)
         live = self.active_orders.get(symbol)
         if not live:
             return
-        for direction, opposite, volume_field in (("0", quote.ask, "ask_volume"),
-                                                  ("1", quote.bid, "bid_volume")):
-            if opposite is None:
+        quote = self.quotes.get(symbol)
+        instrument = self.instruments[symbol]
+        if quote is not None:
+            self.activate_conditions(symbol, quote.last)
+        candidates = []
+        for (identity, _), order in live.items():
+            if order.status not in QUEUED:
                 continue
-            candidates = []
-            for (identity, _), order in live.items():
-                if order.direction != direction or order.status not in QUEUED:
+            if order.price_type == "2":
+                fill_price = Decimal(order.price)
+            elif quote is None:
+                continue
+            elif order.price_type == "1":
+                opposite = quote.ask if order.direction == "0" else quote.bid
+                fill_price = opposite if opposite is not None else quote.last
+            else:
+                fill_price = quote.last
+            if quote is not None and not (quote.lower <= fill_price <= quote.upper):
+                continue
+            candidates.append((order.price_type != "1", order.priority, identity, order, fill_price))
+        for _, _, identity, order, fill_price in sorted(candidates):
+            size = order.remaining
+            account = self.accounts[identity]
+            mark = quote.last if quote is not None else self.marks.get(symbol, fill_price)
+            if order.offset == "0":
+                held = sum(account.positions.get((symbol, order.open_side, date), Position()).volume
+                           for date in ("1", "2"))
+                margin = fill_price * instrument.multiplier * instrument.margin_rate
+                sign = 1 if order.direction == "0" else -1
+                variation = (mark - fill_price) * instrument.multiplier * sign
+                available = account.funds(self)[1]
+                if held + size > MAX_INT or available + (order.margin_unit - margin + variation) * size < 0:
+                    self.release_order(identity, order, ioc=order.tif == "1")
+                    self.notify(identity, "ORDER", order.row())
                     continue
-                limit = {"1": opposite, "4": quote.last}.get(order.price_type, Decimal(order.price))
-                crosses = limit >= opposite if direction == "0" else limit <= opposite
-                if crosses and quote.lower <= limit <= quote.upper:
-                    priority = -limit if direction == "0" else limit
-                    candidates.append((order.price_type != "1", priority, order.priority, identity, order))
-            for _, _, _, identity, order in sorted(candidates):
-                depth = getattr(quote, volume_field)
-                size = min(order.remaining, depth)
-                if not size:
-                    break
-                if order.volume_condition == "3" and size < order.remaining:
-                    continue
-                account = self.accounts[identity]
-                if order.offset == "0":
-                    held = sum(account.positions.get((symbol, order.open_side, date), Position()).volume
-                               for date in ("1", "2"))
-                    margin = opposite * instrument.multiplier * instrument.margin_rate
-                    sign = 1 if direction == "0" else -1
-                    variation = (quote.last - opposite) * instrument.multiplier * sign
-                    available = account.funds(self)[1]
-                    released = ((order.margin_unit + instrument.open_fee) * (order.remaining - size)
-                                if order.tif == "1" else ZERO)
-                    if held + size > MAX_INT or available + released + (order.margin_unit - margin + variation) * size < 0:
-                        self.release_order(identity, order, ioc=order.tif == "1")
-                        self.notify(identity, "ORDER", order.row())
-                        continue
-                setattr(quote, volume_field, depth - size)
-                account.fill(order, instrument, opposite, size)
-                if order.status not in LIVE:
-                    self._untrack_order(identity, order)
-                trade = (symbol, order.exchange, order.ref, order.sysid, str(self.next_trade), direction,
-                         order.offset, format(opposite, "f"), str(size), quote.time, self.day)
-                self.next_trade += 1
-                account.trades.append(trade)
-                self.record_equity(identity, "trade", force=True)
-                self.notify(identity, "TRADE", trade)
-                self.notify(identity, "ORDER", order.row())
+            account.fill(order, instrument, fill_price, size)
+            if order.status not in LIVE:
+                self._untrack_order(identity, order)
+            trade_time = quote.time if quote is not None else order.time
+            trade = (symbol, order.exchange, order.ref, order.sysid, str(self.next_trade), order.direction,
+                     order.offset, format(fill_price, "f"), str(size), trade_time, self.day)
+            self.next_trade += 1
+            account.trades.append(trade)
+            self.record_equity(identity, "trade", force=True)
+            self.notify(identity, "TRADE", trade)
+            self.notify(identity, "ORDER", order.row())
 
     def queue_order(self, order):
         order.priority = self.next_priority

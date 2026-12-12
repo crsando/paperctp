@@ -92,12 +92,11 @@ uv run paperctp --market fixtures/demo_market.json --questdb http://192.168.5.18
 ### 快照、撮合与账务规则
 
 - **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（且优先级高于 QuestDB 动态同步）；可选 `product_overrides` 按品种覆盖 QuestDB 同步合约的手续费或保证金率；`quotes` 提供初始盘口（支持单边缺失报价 `bid: null` 或 `ask: null`）；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；可选 `accounts` 列表（`broker`、`user` 及可选 `starting_cash`）在启动时预登记账户；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
-- **撮合规则**：所有账户共用一份外部买卖一档。报单和每次 `TICK` 均尝试撮合（先买后卖；市价 IOC 优先，其次价格-时间优先，按对手一档价成交并扣减盘口量）。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码及原始请求字段；在途队列超限时客户端返回 `-2`。
+- **撮合规则**：完全忽略盘口交易量（不检查也不扣减 `bid_volume`/`ask_volume`）。立即限价单在资金/仓位及涨跌停校验通过后直接按指定限价全量成交；市价单（`AnyPrice`）按最新对手价（买按 `ask`、卖按 `bid`，单边缺价时自动回退最新价 `last`）全量成交；最新价单（`LastPrice`）按 `last` 全量成交；条件限价单在 `last` 触发后按指定限价全量成交。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码及原始请求字段；在途队列超限时客户端返回 `-2`。
 - **报单类型**：
-  - 限价 GFD（无报价时可挂起，价格超出涨跌停时暂停参与撮合）；
-  - IOC/AV（立即成交剩余撤单，部成资金校验按撤余量后的净冻结计算）与 IOC/CV（FOK，需足量才成交）；
-  - `AnyPrice`（按对手一档价）与 `LastPrice`（以最新价为限价，仍按对手价成交，对应 Lua `order_insert` 零价分支），均要求已有报价；
-  - 条件限价 GFD（支持最新价 `>`/`>=`/`<`/`<=` 触发价，对应 `ContingentCondition` 的 `5`–`8`，提交即冻结，触发后按触发时刻排队）。
+  - 限价单（立即单校验通过即按指定价全量成交，不依赖盘口深度，支持 GFD / IOC / FOK）；
+  - `AnyPrice`（市价单，按最新 `ask`/`bid` 成交，缺对手价回退 `last`）与 `LastPrice`（按最新价 `last` 成交，对应 Lua `order_insert` 零价分支），均要求已有行情快照；
+  - 条件限价 GFD（支持最新价 `>`/`>=`/`<`/`<=` 触发价，对应 `ContingentCondition` 的 `5`–`8`，提交即冻结并挂起待触发，可查询与撤单，触发后按指定价全量成交）。
 - **仓位与保证金**：开仓计入今仓；平仓冻结反向可平仓位。SHFE/INE 普通平仓和平昨用昨仓、平今用今仓；其他交易所普通平仓先昨后今。保证金按持仓加权成本 × 乘数 × 手数 × 保证金率占用；日切（`DAY`）撤销所有未完结 GFD、按盯市或成本结转、合并今昨仓为昨仓、归档日结并清空当日委托/成交表（`MaxOrderRef` 按日归零，与真实 CTP 当日查询语义一致）。回放模式下若存在待消费的回放事件，会拒绝与之冲突的手工 `DAY` 日切。
 - **持久化（`--state`）**：使用 SQLite WAL 模式单事务持久化账户账簿、交易日、引用到的动态合约、盘口、回放游标及单号，一个状态文件仅供单个服务实例独占。**注意**：状态文件仅与账务参数、初始持仓/账户及 `--replay` 哈希绑定，QuestDB 合约与盘口动态更新不会导致状态文件失效；仅修改账务/回放配置或升级快照格式时才需更换或清理旧状态文件。
 
@@ -157,7 +156,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now paperctp.service
 ```
 
-服务单元默认监听 `0.0.0.0:18614`（交易协议）和 `0.0.0.0:18615`（只读 WebUI，局域网访问 `http://192.168.5.10:18615/`），使用 `fixtures/demo_market.json` 并接入 QuestDB (`http://192.168.5.18:9000`) 同步全市场合约与实时盘口，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
+服务单元默认监听 `0.0.0.0:18614`（交易协议）和 `0.0.0.0:18615`（只读 WebUI，局域网访问 `http://192.168.5.10:18615/`），直接接入 QuestDB (`http://192.168.5.18:9000`) 同步全市场合约与实时盘口，账户默认空仓 100 万起步，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
 
 ### 日常更新与运维
 
