@@ -18,6 +18,7 @@
     snapshot: null,
     selectedAccount: loadStoredAccount(),
     activeTab: "orders",
+    quotesFilter: "",
     chartMetric: "balance",
     chartScope: "all",
     activity: null,
@@ -581,22 +582,57 @@
       `</tr>`;
   }
 
+  function fmtQuoteSide(price, volume) {
+    if (price === null || price === undefined || price === "") {
+      return `<span class="sub-dim">-</span>`;
+    }
+    return `${esc(price)} <span class="sub-dim">× ${volume}</span>`;
+  }
+
   function renderQuotes(quotes) {
     $("tab-count-quotes").textContent = String(quotes.length);
     const tbody = $("quotes-tbody");
+    const meta = $("quotes-filter-meta");
     if (!quotes.length) {
+      meta.textContent = "";
       tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">当前暂无活跃盘口快照</td></tr>`;
       return;
     }
-    tbody.innerHTML = quotes
+
+    const query = state.quotesFilter.trim().toLowerCase();
+    const filtered = query
+      ? quotes.filter((q) =>
+          q.symbol.toLowerCase().includes(query) ||
+          q.exchange.toLowerCase().includes(query) ||
+          (q.product && q.product.toLowerCase().includes(query))
+        )
+      : quotes;
+
+    const MAX_ROWS = 200;
+    const displayed = filtered.slice(0, MAX_ROWS);
+    if (!filtered.length) {
+      meta.textContent = `匹配 0 / ${quotes.length} 个合约`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">没有匹配 “${esc(state.quotesFilter.trim())}” 的合约</td></tr>`;
+      return;
+    }
+
+    if (filtered.length > MAX_ROWS) {
+      meta.textContent = `显示前 ${MAX_ROWS} / ${filtered.length} 个合约（输入合约或交易所快速筛选）`;
+    } else if (query) {
+      meta.textContent = `匹配 ${filtered.length} / ${quotes.length} 个合约`;
+    } else {
+      meta.textContent = `共 ${quotes.length} 个合约`;
+    }
+
+    tbody.innerHTML = displayed
       .map(
         (q) =>
           `<tr>` +
             `<td class="symbol-cell">${esc(q.symbol)}</td>` +
             `<td>${esc(q.exchange)}</td>` +
             `<td class="num"><strong>${esc(q.last)}</strong></td>` +
-            `<td class="num">${esc(q.bid)} <span class="sub-dim">× ${q.bid_volume}</span></td>` +
-            `<td class="num">${esc(q.ask)} <span class="sub-dim">× ${q.ask_volume}</span></td>` +
+            `<td class="num">${fmtQuoteSide(q.bid, q.bid_volume)}</td>` +
+            `<td class="num">${fmtQuoteSide(q.ask, q.ask_volume)}</td>` +
             `<td class="num sub-dim">${esc(q.lower)} / ${esc(q.upper)}</td>` +
             `<td class="num sub-dim">${q.multiplier} / ${esc(q.tick)}</td>` +
             `<td class="num sub-dim">${esc(q.time)}</td>` +
@@ -874,6 +910,13 @@
   $("refresh-interval").addEventListener("change", (event) => {
     state.intervalMs = Number(event.target.value) || 0;
     schedule();
+  });
+
+  $("quotes-filter").addEventListener("input", (event) => {
+    state.quotesFilter = event.target.value || "";
+    if (state.snapshot) {
+      renderQuotes(state.snapshot.quotes);
+    }
   });
 
   refresh();

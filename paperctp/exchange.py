@@ -10,7 +10,7 @@ import operator
 import sqlite3
 import time
 
-from .market import MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
+from .market import Instrument, MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
 
 ZERO = Decimal(0)
 HISTORY_LIMIT_MEMORY = 2000
@@ -233,14 +233,31 @@ class Exchange:
         self._pending_history = []
         self.state_path = state_path
         self.revision = 0
-        self.config = hashlib.sha256(repr((market, replay)).encode()).hexdigest()
+        self.config = hashlib.sha256(
+            repr((market.starting_cash, market.mark_on_roll, market.positions, market.accounts, replay)).encode()
+        ).hexdigest()
         self._db = None
         self._last_snapshot = None
+        self._last_quote_persist = time.monotonic()
+        self._quotes_dirty = False
         if state_path is None:
             self.validate_replay()
             self._seed_accounts()
         else:
             self._open_state()
+
+    def upsert_instruments(self, items: dict[str, Instrument]) -> int:
+        updated = 0
+        for symbol, inst in items.items():
+            if symbol in self.market.configured_instruments:
+                continue
+            override = self.market.product_overrides.get(inst.product)
+            if override:
+                inst = replace(inst, **override)
+            if self.instruments.get(symbol) != inst:
+                self.instruments[symbol] = inst
+                updated += 1
+        return updated
 
     def _seed_accounts(self):
         for identity in self.market.accounts:
@@ -453,6 +470,8 @@ class Exchange:
             return
         for direction, opposite, volume_field in (("0", quote.ask, "ask_volume"),
                                                   ("1", quote.bid, "bid_volume")):
+            if opposite is None:
+                continue
             candidates = []
             for (identity, _), order in live.items():
                 if order.direction != direction or order.status not in QUEUED:
@@ -526,6 +545,63 @@ class Exchange:
             if any(name == symbol and pos.volume for (name, _, _), pos in account.positions.items()):
                 self.record_equity(identity, "tick", force=False)
 
+    def apply_market_batch(self, ticks, *, auto_roll=False, seed=False, persist_interval=30.0):
+        """Apply a batch of (day, symbol, quote) ticks from an external feed with throttled persistence."""
+        self.events.clear()
+        self._pending_history.clear()
+        try:
+            if auto_roll and ticks:
+                max_day = max((day for day, _, _ in ticks if day), default="")
+                if max_day > self.day and self.cursor == len(self.replay):
+                    self.roll(max_day)
+                    self.notify(None, "DAY", (self.day,))
+
+            touched_symbols = set()
+            for day, symbol, quote in ticks:
+                if symbol not in self.instruments:
+                    continue
+                if not seed:
+                    if not auto_roll and day != self.day:
+                        continue
+                    if auto_roll and day and day < self.day:
+                        continue
+                self.quotes[symbol] = replace(quote)
+                self.marks[symbol] = quote.last
+                touched_symbols.add(symbol)
+                for account in self.accounts.values():
+                    for (name, _, _), position in account.positions.items():
+                        if name == symbol and position.volume and position.basis is None:
+                            position.basis = quote.last
+                if not seed and symbol in self.active_orders:
+                    self.match(symbol)
+
+            if touched_symbols and self.accounts:
+                for identity, account in self.accounts.items():
+                    if any(name in touched_symbols and pos.volume for (name, _, _), pos in account.positions.items()):
+                        self.record_equity(identity, "tick", force=False)
+
+            events = tuple(self.events)
+            now = time.monotonic()
+            should_persist = bool(events or self._pending_history) or (
+                bool(touched_symbols) and (now - self._last_quote_persist) >= persist_interval
+            )
+            if should_persist and self._db is not None:
+                self.persist()
+                self._last_quote_persist = now
+            else:
+                if touched_symbols and self._db is not None:
+                    self._quotes_dirty = True
+                self._pending_history.clear()
+            return events
+        except Exception:
+            self.events.clear()
+            self._pending_history.clear()
+            if self._last_snapshot is not None:
+                self.restore(self._last_snapshot)
+                if self._db is not None:
+                    self._load_last_history_points(self._db)
+            raise
+
     def roll(self, day, *, from_replay=False):
         require(day > self.day, "1", "Trading day must move forward")
         if not from_replay and self.cursor < len(self.replay):
@@ -592,14 +668,26 @@ class Exchange:
 
     def snapshot(self):
         accounts = []
+        referenced = set(self.quotes)
         for identity, account in self.accounts.items():
+            for (symbol, _, _), pos in account.positions.items():
+                if pos.volume:
+                    referenced.add(symbol)
+            for order in account.orders.values():
+                referenced.add(order.symbol)
             accounts.append((identity, account.cash, account.commission, account.close_profit,
                              account.pre_balance, [(key, asdict(pos)) for key, pos in account.positions.items()],
                              [asdict(order) for order in account.orders.values()], account.trades,
                              account.settlements))
+        saved_instruments = {
+            symbol: asdict(self.instruments[symbol])
+            for symbol in sorted(referenced)
+            if symbol in self.instruments
+        }
         return json.dumps({"version": 2, "config": self.config, "day": self.day,
                            "initial_day": self.initial_day, "cursor": self.cursor,
                            "ids": [self.next_session, self.next_system, self.next_trade, self.next_priority],
+                           "instruments": saved_instruments,
                            "quotes": {symbol: asdict(quote) for symbol, quote in self.quotes.items()},
                            "marks": self.marks, "initial_marks": self.initial_marks,
                            "accounts": accounts}, default=lambda value: format(value, "f"))
@@ -610,8 +698,15 @@ class Exchange:
             raise ValueError("State file requires the original market and replay configuration")
         self.day, self.initial_day, self.cursor = state["day"], state["initial_day"], state["cursor"]
         self.next_session, self.next_system, self.next_trade, self.next_priority = state["ids"]
+        for symbol, row in state.get("instruments", {}).items():
+            if symbol not in self.instruments:
+                self.instruments[symbol] = Instrument(
+                    row["exchange"], row["product"], Decimal(row["tick"]), int(row["multiplier"]),
+                    Decimal(row["margin_rate"]), Decimal(row["open_fee"]), Decimal(row["close_fee"]),
+                    Decimal(row["close_today_fee"]) if row.get("close_today_fee") is not None else None,
+                )
         self.quotes = {symbol: parse_quote(symbol, self.instruments[symbol], row)
-                       for symbol, row in state["quotes"].items()}
+                       for symbol, row in state["quotes"].items() if symbol in self.instruments}
         self.marks = {symbol: Decimal(price) for symbol, price in state["marks"].items()}
         self.initial_marks = {symbol: Decimal(price) for symbol, price in state.get("initial_marks", {}).items()}
         self.accounts = {}
@@ -655,5 +750,11 @@ class Exchange:
                 self._db.execute("ROLLBACK")
             raise
         self._pending_history.clear()
+        self._quotes_dirty = False
         self.revision += 1
         self._last_snapshot = payload
+
+    def flush_if_dirty(self):
+        if self._quotes_dirty and self._db is not None:
+            self.persist()
+            self._last_quote_persist = time.monotonic()

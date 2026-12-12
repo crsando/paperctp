@@ -157,7 +157,9 @@ class Session:
                     and (not product or item.product == product)]
         elif command == "DEPTH":
             symbol, venue = filters
-            data = [(name, exchange.instruments[name].exchange, str(quote.bid), str(quote.ask),
+            data = [(name, exchange.instruments[name].exchange,
+                     "0" if quote.bid is None else str(quote.bid),
+                     "0" if quote.ask is None else str(quote.ask),
                      str(quote.last), str(quote.lower), str(quote.upper), str(quote.bid_volume),
                      str(quote.ask_volume), quote.time)
                     for name, quote in sorted(exchange.quotes.items())
@@ -301,6 +303,7 @@ class Session:
             require(PRICE.fullmatch(price) and Decimal(price) == 0, "1", "Market/last-price order price must be zero")
             require(quote is not None, "5", "No market data configured")
             risk_price = quote.ask if direction == "0" else quote.bid
+            require(risk_price is not None, "5", "No opposite quote available")
 
         order = Order(symbol, instrument.exchange, ref, str(exchange.next_system), direction, offset,
                       price, int(volume), id_, quote.time if quote else clock_time(), exchange.day,
@@ -396,13 +399,14 @@ class Session:
 
 
 class PaperServer:
-    """Wrap an asyncio.Server so shutdown closes active clients, optional WebUI, and SQLite DB."""
+    """Wrap an asyncio.Server so shutdown closes active clients, QuestDB sync, WebUI, and SQLite DB."""
 
-    def __init__(self, server, exchange, clients, web_server=None):
+    def __init__(self, server, exchange, clients, web_server=None, questdb_sync=None):
         self._server = server
         self.exchange = exchange
         self._clients = clients
         self.web = web_server
+        self.questdb = questdb_sync
 
     @property
     def sockets(self):
@@ -416,6 +420,11 @@ class PaperServer:
 
     async def wait_closed(self):
         try:
+            if self.questdb is not None:
+                try:
+                    await self.questdb.close()
+                finally:
+                    self.questdb = None
             try:
                 await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
             except asyncio.TimeoutError:
@@ -428,6 +437,10 @@ class PaperServer:
                     await self.web.close()
                 finally:
                     self.web = None
+            try:
+                self.exchange.flush_if_dirty()
+            except sqlite3.Error as error:
+                logger.error("shutdown_flush_error err=%s", error)
             self.exchange.close()
 
     async def serve_forever(self):
@@ -453,13 +466,31 @@ def write_rows(writer, responses, peer="unknown"):
 
 
 async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None,
-                       replay=(), control_token=None, web_port=None, web_host=None):
+                       replay=(), control_token=None, web_port=None, web_host=None,
+                       questdb_url=None, questdb_interval=1.0, questdb_instrument_interval=300.0):
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
     started_at = time.monotonic()
 
     def server_stats():
         return int(time.monotonic() - started_at), len(clients)
+
+    def broadcast_events(events, source_session=None):
+        for identity, kind, record in events:
+            if source_session is None and kind == "TRADE":
+                logger.info("trade broker=%s user=%s trade_id=%s sysid=%s symbol=%s price=%s vol=%s",
+                            identity[0], identity[1], record[4], record[3], record[0], record[7], record[8])
+            elif source_session is None and kind == "DAY":
+                logger.info("day_roll to=%s source=questdb", record[0])
+            for peer_session, target in list(clients.items()):
+                if kind == "DAY":
+                    if peer_session.state in ("logged_in", "settled"):
+                        write_rows(target, [("DAY", "", *record)], peer_session.peer)
+                elif peer_session.identity == identity and peer_session.state in ("logged_in", "settled"):
+                    if kind == "TRADE":
+                        write_rows(target, [(kind, *record)], peer_session.peer)
+                    elif kind != "ACK" or peer_session is not source_session:
+                        write_rows(target, [("ORDER", "", *record)], peer_session.peer)
 
     async def serve_client(reader, writer):
         peer = _format_peer(writer.get_extra_info("peername"))
@@ -480,16 +511,7 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
                 text = line[:-1].removesuffix(b"\r").decode("ascii", errors="replace")
                 responses, events = session.handle(text)
                 write_rows(writer, responses, peer)
-                for identity, kind, record in events:
-                    for peer_session, target in list(clients.items()):
-                        if kind == "DAY":
-                            if peer_session.state in ("logged_in", "settled"):
-                                write_rows(target, [("DAY", "", *record)], peer_session.peer)
-                        elif peer_session.identity == identity and peer_session.state in ("logged_in", "settled"):
-                            if kind == "TRADE":
-                                write_rows(target, [(kind, *record)], peer_session.peer)
-                            elif kind != "ACK" or peer_session is not session:
-                                write_rows(target, [("ORDER", "", *record)], peer_session.peer)
+                broadcast_events(events, source_session=session)
                 await writer.drain()
         except ConnectionError:
             pass
@@ -502,9 +524,27 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
             except ConnectionError:
                 pass
 
+    questdb_sync = None
+    if questdb_url:
+        from .questdb import QuestDBSync
+
+        questdb_sync = QuestDBSync(
+            questdb_url,
+            exchange,
+            on_events=lambda events: broadcast_events(events, source_session=None),
+            interval=questdb_interval,
+            instrument_interval=questdb_instrument_interval,
+        )
+        try:
+            await questdb_sync.sync_initial()
+        except Exception as error:
+            logger.warning("questdb_initial_failed url=%s err=%s", questdb_url, error)
+
     try:
         server = await asyncio.start_server(serve_client, host, port, limit=MAX_LINE)
     except Exception:
+        if questdb_sync is not None:
+            await questdb_sync.close()
         exchange.close()
         raise
     web_server = None
@@ -519,15 +559,20 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
                 port=web_port,
             )
         except Exception:
+            if questdb_sync is not None:
+                await questdb_sync.close()
             server.close()
             await server.wait_closed()
             exchange.close()
             raise
-    return PaperServer(server, exchange, clients, web_server=web_server)
+    if questdb_sync is not None:
+        questdb_sync.start()
+    return PaperServer(server, exchange, clients, web_server=web_server, questdb_sync=questdb_sync)
 
 
 async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, control_token=None,
-                web_port=None, web_host=None):
+                web_port=None, web_host=None, questdb_url=None, questdb_interval=1.0,
+                questdb_instrument_interval=300.0):
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     stop_reason = []
@@ -548,16 +593,19 @@ async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, 
     try:
         async with await start_server(port, market, host=host, state_path=state_path,
                                       replay=replay, control_token=control_token,
-                                      web_port=web_port, web_host=web_host) as server:
+                                      web_port=web_port, web_host=web_host,
+                                      questdb_url=questdb_url, questdb_interval=questdb_interval,
+                                      questdb_instrument_interval=questdb_instrument_interval) as server:
             bound_host, bound_port = server.sockets[0].getsockname()[:2]
             if bound_host not in ("127.0.0.1", "::1", "localhost") and not control_token:
                 logger.warning("control_unauthenticated host=%s hint=set --control-token or PAPERCTP_CONTROL_TOKEN",
                                bound_host)
-            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d control_auth=%s web=%s",
+            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d control_auth=%s web=%s questdb=%s",
                         bound_host, bound_port, server.exchange.day,
                         state_path or "memory", len(server.exchange.replay),
                         "token" if control_token else "open",
-                        server.web.url if server.web is not None else "disabled")
+                        server.web.url if server.web is not None else "disabled",
+                        questdb_url or "disabled")
             await stop_event.wait()
             logger.info("shutdown signal=%s", stop_reason[0] if stop_reason else "stop")
         logger.info("stopped")
@@ -575,6 +623,12 @@ def main():
     parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
     parser.add_argument("--state", help="SQLite state file for one paper server")
     parser.add_argument("--replay", help="JSONL tick/day events advanced with STEP")
+    parser.add_argument("--questdb",
+                        help="QuestDB HTTP URL for ctp_instrument/ctp_tick sync (default: PAPERCTP_QUESTDB_URL)")
+    parser.add_argument("--questdb-interval", type=float, default=1.0,
+                        help="QuestDB tick poll interval in seconds (default: 1.0)")
+    parser.add_argument("--questdb-instrument-interval", type=float, default=300.0,
+                        help="QuestDB instrument/limit refresh interval in seconds (default: 300.0)")
     parser.add_argument("--control-token",
                         help="Require CTL token before TICK/DAY/STEP (default: PAPERCTP_CONTROL_TOKEN)")
     parser.add_argument("--log-level", choices=("debug", "info", "warn", "warning", "error", "off"),
@@ -586,6 +640,15 @@ def main():
         parser.error("--port must be between 0 and 65535")
     if args.web_port is not None and not 0 <= args.web_port <= 65535:
         parser.error("--web-port must be between 0 and 65535")
+    if args.questdb_interval <= 0:
+        parser.error("--questdb-interval must be positive")
+    if args.questdb_instrument_interval <= 0:
+        parser.error("--questdb-instrument-interval must be positive")
+    questdb_url = args.questdb if args.questdb is not None else os.environ.get("PAPERCTP_QUESTDB_URL")
+    if questdb_url == "":
+        questdb_url = None
+    if questdb_url is not None and not questdb_url.startswith(("http://", "https://")):
+        parser.error("--questdb must start with http:// or https://")
     control_token = args.control_token if args.control_token is not None else os.environ.get("PAPERCTP_CONTROL_TOKEN")
     if control_token == "":
         control_token = None
@@ -600,7 +663,9 @@ def main():
         raise SystemExit(1) from None
     try:
         asyncio.run(serve(args.port, market, args.state, replay, host=args.host,
-                          control_token=control_token, web_port=args.web_port, web_host=args.web_host))
+                          control_token=control_token, web_port=args.web_port, web_host=args.web_host,
+                          questdb_url=questdb_url, questdb_interval=args.questdb_interval,
+                          questdb_instrument_interval=args.questdb_instrument_interval))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as error:

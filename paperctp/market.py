@@ -73,8 +73,8 @@ DEFAULT_INSTRUMENTS = {
 
 @dataclass
 class Quote:
-    bid: Decimal
-    ask: Decimal
+    bid: Decimal | None
+    ask: Decimal | None
     last: Decimal
     lower: Decimal
     upper: Decimal
@@ -84,15 +84,24 @@ class Quote:
 
 
 def parse_quote(symbol, instrument, row):
-    prices = [positive_price(row[key]) for key in ("bid", "ask", "last", "lower", "upper")]
-    bid, ask, last, lower, upper = prices
+    bid = None if row["bid"] in (None, "") else positive_price(row["bid"])
+    ask = None if row["ask"] in (None, "") else positive_price(row["ask"])
+    last, lower, upper = (positive_price(row[key]) for key in ("last", "lower", "upper"))
     time = row["time"]
-    if (not (lower <= bid <= ask <= upper and lower <= last <= upper)
-            or any(price % instrument.tick for price in prices)
+    bid_volume = quantity(row["bid_volume"])
+    ask_volume = quantity(row["ask_volume"])
+    checked = [price for price in (bid, ask, last, lower, upper) if price is not None]
+    if (not (lower <= last <= upper)
+            or (bid is not None and not (lower <= bid <= upper))
+            or (ask is not None and not (lower <= ask <= upper))
+            or (bid is not None and ask is not None and bid > ask)
+            or (bid is None and bid_volume != 0)
+            or (ask is None and ask_volume != 0)
+            or any(price % instrument.tick for price in checked)
             or not isinstance(time, str)
             or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", time)):
         raise ValueError(f"Invalid quote: {symbol}")
-    return Quote(*prices, quantity(row["bid_volume"]), quantity(row["ask_volume"]), time)
+    return Quote(bid, ask, last, lower, upper, bid_volume, ask_volume, time)
 
 
 @dataclass
@@ -106,6 +115,8 @@ class Position:
 @dataclass
 class Market:
     instruments: dict = field(default_factory=DEFAULT_INSTRUMENTS.copy)
+    configured_instruments: set = field(default_factory=set)
+    product_overrides: dict = field(default_factory=dict)
     quotes: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
     accounts: dict = field(default_factory=dict)
@@ -141,6 +152,19 @@ class Market:
                 nonnegative(row["close_today_fee"]) if "close_today_fee" in row else None)
             if market.instruments[symbol].margin_rate > 1:
                 raise ValueError(f"Invalid margin rate: {symbol}")
+            market.configured_instruments.add(symbol)
+        for product, row in data.get("product_overrides", {}).items():
+            if not SYMBOL.fullmatch(product) or not isinstance(row, dict):
+                raise ValueError(f"Invalid product override: {product}")
+            override = {}
+            if "margin_rate" in row:
+                override["margin_rate"] = nonnegative(row["margin_rate"])
+                if override["margin_rate"] > 1:
+                    raise ValueError(f"Invalid margin rate for product: {product}")
+            for fee_key in ("open_fee", "close_fee", "close_today_fee"):
+                if fee_key in row:
+                    override[fee_key] = nonnegative(row[fee_key])
+            market.product_overrides[product] = override
         for symbol, row in data.get("quotes", {}).items():
             market.quotes[symbol] = parse_quote(symbol, market.instruments[symbol], row)
         for row in data.get("positions", []):

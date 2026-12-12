@@ -7,10 +7,11 @@
 ## 目录结构
 
 ```text
-paperctp/          模拟交易所核心（market.py、exchange.py、server.py、ctl.py、log.py、web.py、static/）
+paperctp/          模拟交易所核心（market.py、exchange.py、questdb.py、server.py、ctl.py、log.py、web.py、static/）
 compat/            ABI 兼容的 C++ Trader 动态库与纯虚桩生成器（gen_autostub.py）
 deploy/            systemd 用户服务模板（paperctp.service）
 fixtures/          示例行情与初始持仓配置（demo_market.json）
+tools/             QuestDB 合约元信息冷启动工具（dump_instruments.lua、seed_instruments_qdb.py）
 tests/             Python 单元测试、运维测试与 ctp.luajit 端到端验收
 probe/             早期原厂 CTP 协议（XMP/FTDC）探针归档
 pyproject.toml     uv 项目配置与 CLI 入口（paperctp / paperctp-ctl）
@@ -65,9 +66,13 @@ return {
 ```sh
 uv sync
 uv run paperctp --market fixtures/demo_market.json --web-port 18615
+# 如需直接接入 QuestDB 中的全市场合约（ctp_instrument）与实时/最新行情（ctp_tick / ctp_daily）：
+uv run paperctp --market fixtures/demo_market.json --questdb http://192.168.5.18:9000 --web-port 18615
 ```
 
-开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面：通过顶部账户选择框切换任意系统已登记账户（无需客户端当前在线），查看账户余额与风险度、历史资金净值曲线（随开户/成交/行情盯市/日切持久化记录到 SQLite `account_history`）、当前今昨仓持仓，以及当日委托、当日成交、当前盘口与历史日结 Tab（支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
+开启 `--questdb <URL>`（或环境变量 `PAPERCTP_QUESTDB_URL`）后，服务端启动时会从 QuestDB 冷加载 `ctp_instrument` 全市场期货合约、`ctp_daily` 涨跌停板与 `ctp_tick` 最新盘口（支持缺一侧报价的涨跌停/冷门单边盘口），并在后台按 `--questdb-interval`（默认 `1.0s`）增量轮询：对存在活跃挂单/条件单的合约逐笔回放撮合，对其余合约拉取按 `ts` 分区裁剪的最新快照，同时按 `--questdb-instrument-interval`（默认 `300s`）刷新合约与涨跌停板并支持交易日自动日切。可使用 `uv run python tools/seed_instruments_qdb.py --profile simnow-7x24 --qdb http://192.168.5.18:9000` 从 SimNow/实盘通道拉取全市场合约并写入 `ctp_instrument`。
+
+开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面：通过顶部账户选择框切换任意系统已登记账户（无需客户端当前在线），查看账户余额与风险度、历史资金净值曲线（随开户/成交/行情盯市/日切持久化记录到 SQLite `account_history`）、当前今昨仓持仓，以及当日委托、当日成交、当前盘口与历史日结 Tab（支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)，后续实时行情、全市场合约同步与持仓风险指标（VaR）规划见 [docs/market-data-and-risk.md](docs/market-data-and-risk.md)。
 
 ### 已接通的 CTP 交易接口
 
@@ -86,7 +91,7 @@ uv run paperctp --market fixtures/demo_market.json --web-port 18615
 
 ### 快照、撮合与账务规则
 
-- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（`rb2701`、`cu2701`、`IF2701`、`IH2701`、`IC2701`、`IM2701`）；`quotes` 提供初始盘口；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；可选 `accounts` 列表（`broker`、`user` 及可选 `starting_cash`）在启动时预登记账户；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
+- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（且优先级高于 QuestDB 动态同步）；可选 `product_overrides` 按品种覆盖 QuestDB 同步合约的手续费或保证金率；`quotes` 提供初始盘口（支持单边缺失报价 `bid: null` 或 `ask: null`）；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；可选 `accounts` 列表（`broker`、`user` 及可选 `starting_cash`）在启动时预登记账户；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
 - **撮合规则**：所有账户共用一份外部买卖一档。报单和每次 `TICK` 均尝试撮合（先买后卖；市价 IOC 优先，其次价格-时间优先，按对手一档价成交并扣减盘口量）。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码及原始请求字段；在途队列超限时客户端返回 `-2`。
 - **报单类型**：
   - 限价 GFD（无报价时可挂起，价格超出涨跌停时暂停参与撮合）；
@@ -94,7 +99,7 @@ uv run paperctp --market fixtures/demo_market.json --web-port 18615
   - `AnyPrice`（按对手一档价）与 `LastPrice`（以最新价为限价，仍按对手价成交，对应 Lua `order_insert` 零价分支），均要求已有报价；
   - 条件限价 GFD（支持最新价 `>`/`>=`/`<`/`<=` 触发价，对应 `ContingentCondition` 的 `5`–`8`，提交即冻结，触发后按触发时刻排队）。
 - **仓位与保证金**：开仓计入今仓；平仓冻结反向可平仓位。SHFE/INE 普通平仓和平昨用昨仓、平今用今仓；其他交易所普通平仓先昨后今。保证金按持仓加权成本 × 乘数 × 手数 × 保证金率占用；日切（`DAY`）撤销所有未完结 GFD、按盯市或成本结转、合并今昨仓为昨仓、归档日结并清空当日委托/成交表（`MaxOrderRef` 按日归零，与真实 CTP 当日查询语义一致）。回放模式下若存在待消费的回放事件，会拒绝与之冲突的手工 `DAY` 日切。
-- **持久化（`--state`）**：使用 SQLite WAL 模式单事务持久化账户账簿、交易日、盘口、回放游标及单号，一个状态文件仅供单个服务实例独占。**注意**：状态文件与 `--market` / `--replay` 内容哈希及快照版本绑定，修改配置或升级快照格式后需更换或清理旧状态文件再启动。
+- **持久化（`--state`）**：使用 SQLite WAL 模式单事务持久化账户账簿、交易日、引用到的动态合约、盘口、回放游标及单号，一个状态文件仅供单个服务实例独占。**注意**：状态文件仅与账务参数、初始持仓/账户及 `--replay` 哈希绑定，QuestDB 合约与盘口动态更新不会导致状态文件失效；仅修改账务/回放配置或升级快照格式时才需更换或清理旧状态文件。
 
 ## 监控、控制命令与日志
 
@@ -152,7 +157,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now paperctp.service
 ```
 
-服务单元默认监听 `0.0.0.0:18614`（交易协议）和 `0.0.0.0:18615`（只读 WebUI，局域网访问 `http://192.168.5.10:18615/`），使用 `fixtures/demo_market.json`，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
+服务单元默认监听 `0.0.0.0:18614`（交易协议）和 `0.0.0.0:18615`（只读 WebUI，局域网访问 `http://192.168.5.10:18615/`），使用 `fixtures/demo_market.json` 并接入 QuestDB (`http://192.168.5.18:9000`) 同步全市场合约与实时盘口，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
 
 ### 日常更新与运维
 
