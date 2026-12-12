@@ -60,48 +60,50 @@ return {
 
 ## 快速启动（uv）
 
-项目由 `uv` 管理 Python 运行环境（零第三方运行时依赖），服务端默认监听 `0.0.0.0:18614`（可用 `--host` / `--port` 覆盖）：
+项目由 `uv` 管理 Python 运行环境（零第三方运行时依赖），服务端默认仅监听本机回环 `127.0.0.1:18614`（局域网暴露时显式传入 `--host 0.0.0.0` 并建议同时配置 `--control-token` / `PAPERCTP_CONTROL_TOKEN`）：
 
 ```sh
 uv sync
 uv run paperctp --market fixtures/demo_market.json
 ```
 
-也支持 `uv run python -m paperctp ...`。
+也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
 
 ### 已接通的 CTP 交易接口
 
 | CTP 方法 | Lua trader 模板入口 | 行为 |
 | --- | --- | --- |
-| `ReqAuthenticate` / `ReqUserLogin` / `ReqSettlementInfoConfirm` | `start()` | 本地模拟认证、登录、结算确认，返回 `TradingDay`、`FrontID`、`SessionID` 与当日 `MaxOrderRef` |
+| `SubscribePrivateTopic` | `start()`（`libctpc` 默认 `RESTART`） | 支持 `RESTART` / `RESUME`（登录后重放当日委托与成交再衔接实时推送）与 `QUICK`（仅推送登录后回报）；无本地流文件时 `RESUME` 等价于 `RESTART` |
+| `ReqAuthenticate` / `ReqUserLogin` / `ReqSettlementInfoConfirm` | `start()` | 本地模拟认证、登录、结算确认，返回 `TradingDay`、`FrontID`、`SessionID` 与当日 `MaxOrderRef`；支持多地址回退（含 `localhost` 双栈）与同实例断线自动重连 |
 | `ReqQryInstrument` | `query_instrument([symbol])` | 按 `InstrumentID`、`ExchangeID`、`ExchangeInstID`、`ProductID` 过滤，返回期货品种、乘数、最小变动价位 |
-| `ReqQryInvestorPosition` | `query_position()` | 按合约、交易所过滤，返回多空、今昨仓量和冻结量 |
+| `ReqQryInvestorPosition` | `query_position()` | 按合约、交易所过滤，返回多空、今昨仓量、冻结量以及 `PositionCost`、`OpenCost`、`UseMargin`、`PositionProfit` |
 | `ReqQryDepthMarketData` | `query_depth_market_data(symbol)` | 返回买卖一价格及剩余量、最新价、涨跌停和快照时间；无盘口返回错误 |
-| `ReqOrderInsert` / `ReqOrderAction` | `place`、`trade`、`cancel` | 限价 GFD、最新价触发的条件限价 GFD、限价或一档市价 IOC/FOK、最新价 IOC/FOK、撤单、`OnRtnOrder` 和 `OnRtnTrade` |
+| `ReqOrderInsert` / `ReqOrderAction` | `place`、`trade`、`cancel` | 限价 GFD、最新价触发的条件限价 GFD、限价或一档市价 IOC/FOK、最新价 IOC/FOK；两阶段 `OnRtnOrder`（先 `InsertSubmitted`/`Unknown`/空 `OrderSysID`，再 `Accepted`/分配 `OrderSysID`）、`OnRtnTrade`、按 `FrontID+SessionID+OrderRef` 或 `ExchangeID+OrderSysID` 校验撤单，拒单回调回填请求结构体 |
 | `ReqQryOrder` / `ReqQryTrade` | `query_order([symbol])` / `query_trade([symbol])` | 返回当前交易日委托/成交，支持合约、交易所、编号与时间段过滤 |
 | `ReqQryTradingAccount` | `query_account()` | 权益、可用资金、占用和冻结保证金、当日手续费、平仓盈亏、浮动盈亏、冻结手续费和上日权益 |
 
-服务端和模拟 Trader 始终使用同一版内部协议，更新时一起替换。
+服务端和模拟 Trader 始终使用同一版内部协议（当前为 v3），更新时一起替换。
 
 ### 快照、撮合与账务规则
 
-- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（`rb2701`、`cu2701`、`IF2701`、`IH2701`、`IC2701`、`IM2701`）；`quotes` 提供初始盘口；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。
-- **撮合规则**：所有账户共用一份外部买卖一档。报单和每次 `TICK` 均尝试撮合（先买后卖；市价 IOC 优先，其次价格-时间优先，按对手一档价成交并扣减盘口量）。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码。
+- **行情与初始配置（`--market`）**：读取本地 JSON。`instruments` 通过 `exchange`、`product`、`tick`、`multiplier`、`margin_rate`（默认 `0.1`）、`open_fee`、`close_fee`、`close_today_fee` 扩充或覆盖默认合约（`rb2701`、`cu2701`、`IF2701`、`IH2701`、`IC2701`、`IM2701`）；`quotes` 提供初始盘口；`positions` 可按 `symbol`、`side`（`long`/`short`）、`today`、`yesterday` 和可选 `price` 配置每个新账户的初始持仓（无初始盘口时必须显式提供 `price`）；`accounting.starting_cash` 默认 `1000000.00`，`accounting.mark_on_roll` 默认 `true`。以 `DAY` 事件开头的回放必须显式提供 `trading_day`。
+- **撮合规则**：所有账户共用一份外部买卖一档。报单和每次 `TICK` 均尝试撮合（先买后卖；市价 IOC 优先，其次价格-时间优先，按对手一档价成交并扣减盘口量）。所有报单业务校验统一在服务端完成，非法报单通过 `OnRspOrderInsert` 返回明确错误码及原始请求字段；在途队列超限时客户端返回 `-2`。
 - **报单类型**：
   - 限价 GFD（无报价时可挂起，价格超出涨跌停时暂停参与撮合）；
-  - IOC/AV（立即成交剩余撤单）与 IOC/CV（FOK，需足量才成交）；
+  - IOC/AV（立即成交剩余撤单，部成资金校验按撤余量后的净冻结计算）与 IOC/CV（FOK，需足量才成交）；
   - `AnyPrice`（按对手一档价）与 `LastPrice`（以最新价为限价，仍按对手价成交，对应 Lua `order_insert` 零价分支），均要求已有报价；
   - 条件限价 GFD（支持最新价 `>`/`>=`/`<`/`<=` 触发价，对应 `ContingentCondition` 的 `5`–`8`，提交即冻结，触发后按触发时刻排队）。
-- **仓位与保证金**：开仓计入今仓；平仓冻结反向可平仓位。SHFE/INE 普通平仓和平昨用昨仓、平今用今仓；其他交易所普通平仓先昨后今。保证金按持仓加权成本 × 乘数 × 手数 × 保证金率占用；日切（`DAY`）撤销所有未完结 GFD、按盯市或成本结转、合并今昨仓为昨仓、归档日结并清空当日委托/成交表（`MaxOrderRef` 按日归零，与真实 CTP 当日查询语义一致）。
-- **持久化（`--state`）**：使用 SQLite WAL 模式单事务持久化账户账簿、交易日、盘口、回放游标及单号，一个状态文件仅供单个服务实例独占。**注意**：状态文件与 `--market` / `--replay` 内容哈希绑定，修改行情配置后需更换或清理旧状态文件再启动。
+- **仓位与保证金**：开仓计入今仓；平仓冻结反向可平仓位。SHFE/INE 普通平仓和平昨用昨仓、平今用今仓；其他交易所普通平仓先昨后今。保证金按持仓加权成本 × 乘数 × 手数 × 保证金率占用；日切（`DAY`）撤销所有未完结 GFD、按盯市或成本结转、合并今昨仓为昨仓、归档日结并清空当日委托/成交表（`MaxOrderRef` 按日归零，与真实 CTP 当日查询语义一致）。回放模式下若存在待消费的回放事件，会拒绝与之冲突的手工 `DAY` 日切。
+- **持久化（`--state`）**：使用 SQLite WAL 模式单事务持久化账户账簿、交易日、盘口、回放游标及单号，一个状态文件仅供单个服务实例独占。**注意**：状态文件与 `--market` / `--replay` 内容哈希及快照版本绑定，修改配置或升级快照格式后需更换或清理旧状态文件再启动。
 
 ## 监控、控制命令与日志
 
 ### 协议控制命令与 `paperctp-ctl`
 
-任何完成 `HELLO` 的连接均可发送以下文本命令（Tab 分隔、换行结尾）：
+完成 `HELLO` 的连接可发送只读监控命令 `STATUS`；写操作（`TICK`、`DAY`、`STEP`）在服务端设置了 `--control-token` / `PAPERCTP_CONTROL_TOKEN` 时需先发送 `CTL <id> <token>` 鉴权（Tab 分隔、换行结尾）：
 
 ```text
+CTL <id> <token>
 STATUS <id>
 TICK <id> <YYYYMMDD> <symbol> <bid> <ask> <last> <lower> <upper> <bid_volume> <ask_volume> <HH:MM:SS>
 DAY <id> <YYYYMMDD>
@@ -111,15 +113,15 @@ STEP <id>
 - `STATUS`：只读监控命令（不写盘、不改状态），依次返回 `trading_day`、`uptime_sec`、`clients`、`accounts`、`active_orders`、`orders`、`trades`、`quotes`、`replay_cursor`、`replay_total`、`revision`。
 - `TICK` / `DAY` / `STEP`：注入盘口快照、推进交易日、或按 `--replay ticks.jsonl` 逐条回放。
 
-推荐使用内置 CLI `paperctp-ctl`（默认连接 `127.0.0.1:18614`，支持 `--host` / `--port` / `--timeout`）：
+推荐使用内置 CLI `paperctp-ctl`（默认连接 `127.0.0.1:18614`，支持 `--host` / `--port` / `--timeout` / `--token`）：
 
 ```sh
 uv run paperctp-ctl ping                                # 本机存活探针
 uv run paperctp-ctl --host 192.168.5.10 ping            # 局域网存活探针
 uv run paperctp-ctl --host 192.168.5.10 status          # key=value 运行指标
 uv run paperctp-ctl --host 192.168.5.10 status --json   # JSON 指标，便于脚本/看板采集
-uv run paperctp-ctl --host 192.168.5.10 day 20270105    # 推进交易日
-uv run paperctp-ctl --host 192.168.5.10 step            # 推进一条回放事件
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" day 20270105  # 推进交易日
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" step          # 推进一条回放事件
 ```
 
 ### 日志与优雅退出
@@ -140,15 +142,17 @@ uv run paperctp-ctl --host 192.168.5.10 step            # 推进一条回放事�
 git clone git@github.com:crsando/paperctp.git ~/src/paperctp
 cd ~/src/paperctp
 uv sync
-make build
+# 如该主机同时运行 ctp.luajit 客户端，再构建模拟 Trader 兼容库（需同级目录存在 ../ctp.luajit/lib）：
+# make build
 
 mkdir -p ~/.config/systemd/user
 cp deploy/paperctp.service ~/.config/systemd/user/paperctp.service
+# 建议在 unit 中配置 Environment=PAPERCTP_CONTROL_TOKEN=<随机口令>
 systemctl --user daemon-reload
 systemctl --user enable --now paperctp.service
 ```
 
-默认配置监听 `0.0.0.0:18614`，使用 `fixtures/demo_market.json`，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
+服务单元默认监听 `0.0.0.0:18614`，使用 `fixtures/demo_market.json`，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
 
 ### 日常更新与运维
 
@@ -157,7 +161,7 @@ systemctl --user enable --now paperctp.service
 cd ~/src/paperctp
 git pull --ff-only
 uv sync
-make build
+# 仅在同时需要本机 Trader 兼容库时执行：make build
 cp deploy/paperctp.service ~/.config/systemd/user/paperctp.service
 systemctl --user daemon-reload
 systemctl --user restart paperctp.service
@@ -180,9 +184,10 @@ uv run paperctp-ctl --host 192.168.5.10 status --json
 ```sh
 make sync           # 初始化/同步 uv 虚拟环境
 make                # 构建当前平台的 compat 模拟 Trader 动态库（支持 DEBUG=1 SANITIZE=1）
-make test           # 运行 Python 单元测试、macOS/Linux C++ 语法检查和 ctp.luajit 联调验收
+make test           # 运行 Python 单元测试、当前平台 C++ 语法检查和 ctp.luajit 联调验收
 make test-py        # 仅运行 Python 单元与运维测试
 make test-compat    # 运行 ctp.luajit 端到端验收（使用开发构建目录）
+make syntax-all     # 同时检查 macOS 与 Linux 两套 SDK 头文件的 C++ 语法
 sudo make install   # 安装到 /usr/local/lib/ctp.luajit/provider/paperctp/（支持 PREFIX / DESTDIR）
 sudo make uninstall # 卸载已安装的 provider/paperctp 目录
 make clean          # 清理构建产物
@@ -198,6 +203,9 @@ make clean          # 清理构建产物
 ```sh
 make test-probe
 uv run python probe/check_ctpc.py
+
+# 单独运行 C++ 探针需先启动协议监听端（预期收到 OnRspError error_id=9001，探针按未建连退出码 1 返回）
+uv run python probe/paperctp.py --port 18613 &
 make -C probe && ./probe/ctp_trader_probe tcp://127.0.0.1:18613 --timeout 2
 ```
 

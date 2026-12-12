@@ -99,6 +99,7 @@ class Position:
     volume: int = 0
     frozen: int = 0
     basis: Decimal | None = None
+    open_basis: Decimal | None = None
 
 
 @dataclass
@@ -114,10 +115,14 @@ class Market:
     def load(cls, path):
         with open(path, encoding="utf-8") as source:
             data = json.load(source, parse_float=Decimal)
+        if not isinstance(data, dict):
+            raise ValueError("Market configuration must be a JSON object")
         market = cls()
         if "trading_day" in data:
             market.day = trading_day(data["trading_day"])
         accounting = data.get("accounting", {})
+        if not isinstance(accounting, dict):
+            raise ValueError("accounting must be a JSON object")
         market.starting_cash = nonnegative(accounting.get("starting_cash", market.starting_cash))
         market.mark_on_roll = accounting.get("mark_on_roll", True)
         if type(market.mark_on_roll) is not bool:
@@ -146,11 +151,18 @@ class Market:
             today = quantity(row.get("today", 0))
             yesterday = quantity(row.get("yesterday", 0))
             quantity(today + yesterday)
+            quote = market.quotes.get(symbol)
+            if "price" in row:
+                basis = positive_price(row["price"])
+            elif quote is not None:
+                basis = quote.last
+            elif today or yesterday:
+                raise ValueError(f"Starting position {symbol} {side} requires an explicit price or initial quote")
+            else:
+                basis = None
             for date, size in (("1", today), ("2", yesterday)):
                 key = (symbol, direction, date)
                 if key in market.positions:
                     raise ValueError(f"Duplicate starting position: {symbol} {side}")
-                quote = market.quotes.get(symbol)
-                basis = (positive_price(row["price"]) if "price" in row else quote.last if quote else None)
-                market.positions[key] = Position(size, basis=basis)
+                market.positions[key] = Position(size, basis=basis, open_basis=basis)
         return market

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import socket
 import sys
 
@@ -28,27 +29,44 @@ STATUS_FIELDS = (
 def _roundtrip(port, commands, *, host=DEFAULT_CTL_HOST, timeout=3.0):
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        stream = sock.makefile("rwb", buffering=0)
         payload = "".join("\t".join(cmd) + "\n" for cmd in commands).encode("ascii")
-        stream.write(payload)
+        sock.sendall(payload)
+        stream = sock.makefile("rb")
         replies = []
         for _ in commands:
             line = stream.readline()
             if not line.endswith(b"\n"):
                 raise RuntimeError("Server closed connection before replying")
-            replies.append(line[:-1].decode("ascii").split("\t"))
+            replies.append(line[:-1].removesuffix(b"\r").decode("ascii").split("\t"))
         return replies
 
 
+def _control_roundtrip(port, command, *, host=DEFAULT_CTL_HOST, timeout=3.0, token=None):
+    commands = [("HELLO", "3")]
+    if token:
+        commands.append(("CTL", "0", token))
+    commands.append(command)
+    replies = _roundtrip(port, commands, host=host, timeout=timeout)
+    if replies[0] != ["OK"]:
+        raise RuntimeError(f"Unexpected HELLO reply: {replies[0]}")
+    if token:
+        auth = replies[1]
+        if auth[0] == "ERROR":
+            raise RuntimeError(f"Server error {auth[3]}: {auth[4]}")
+        if auth != ["CTL", "0", "OK"]:
+            raise RuntimeError(f"Unexpected CTL reply: {auth}")
+    return replies[-1]
+
+
 def ping(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
-    (hello,) = _roundtrip(port, [("HELLO", "2")], host=host, timeout=timeout)
+    (hello,) = _roundtrip(port, [("HELLO", "3")], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     return True
 
 
 def query_status(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STATUS", "1")], host=host, timeout=timeout)
+    hello, reply = _roundtrip(port, [("HELLO", "3"), ("STATUS", "1")], host=host, timeout=timeout)
     if hello != ["OK"]:
         raise RuntimeError(f"Unexpected HELLO reply: {hello}")
     if reply[0] == "ERROR":
@@ -62,10 +80,8 @@ def query_status(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
     return data
 
 
-def send_day(day, port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("DAY", "1", day)], host=host, timeout=timeout)
-    if hello != ["OK"]:
-        raise RuntimeError(f"Unexpected HELLO reply: {hello}")
+def send_day(day, port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0, token=None):
+    reply = _control_roundtrip(port, ("DAY", "1", day), host=host, timeout=timeout, token=token)
     if reply[0] == "ERROR":
         raise RuntimeError(f"Server error {reply[3]}: {reply[4]}")
     if reply != ["DAY", "1", day]:
@@ -73,10 +89,8 @@ def send_day(day, port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
     return day
 
 
-def send_step(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0):
-    hello, reply = _roundtrip(port, [("HELLO", "2"), ("STEP", "1")], host=host, timeout=timeout)
-    if hello != ["OK"]:
-        raise RuntimeError(f"Unexpected HELLO reply: {hello}")
+def send_step(port=DEFAULT_PORT, *, host=DEFAULT_CTL_HOST, timeout=3.0, token=None):
+    reply = _control_roundtrip(port, ("STEP", "1"), host=host, timeout=timeout, token=token)
     if reply[0] == "ERROR":
         raise RuntimeError(f"Server error {reply[3]}: {reply[4]}")
     if reply[:2] != ["STEP", "1"] or len(reply) != 5:
@@ -89,6 +103,7 @@ def main(argv=None):
     parser.add_argument("--host", default=DEFAULT_CTL_HOST, help=f"Server host (default: {DEFAULT_CTL_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--timeout", type=float, default=3.0)
+    parser.add_argument("--token", help="Control token for DAY/STEP (default: PAPERCTP_CONTROL_TOKEN)")
     sub = parser.add_subparsers(dest="action", required=True)
 
     sub.add_parser("ping", help="Check whether the server accepts HELLO")
@@ -103,6 +118,7 @@ def main(argv=None):
     step_parser.add_argument("--json", action="store_true", help="Print step result as JSON")
 
     args = parser.parse_args(argv)
+    token = args.token if args.token is not None else os.environ.get("PAPERCTP_CONTROL_TOKEN")
     try:
         if args.action == "ping":
             ping(args.port, host=args.host, timeout=args.timeout)
@@ -114,10 +130,10 @@ def main(argv=None):
             else:
                 print(" ".join(f"{key}={value}" for key, value in data.items()))
         elif args.action == "day":
-            day = send_day(args.trading_day, args.port, host=args.host, timeout=args.timeout)
+            day = send_day(args.trading_day, args.port, host=args.host, timeout=args.timeout, token=token)
             print(f"trading_day={day}")
         elif args.action == "step":
-            data = send_step(args.port, host=args.host, timeout=args.timeout)
+            data = send_step(args.port, host=args.host, timeout=args.timeout, token=token)
             if args.json:
                 print(json.dumps(data, sort_keys=False))
             else:

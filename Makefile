@@ -6,7 +6,7 @@ DEFAULT_TRADER := $(if $(filter Darwin:arm64,$(HOST)),compat/build/thosttraderap
 LIBDIR ?= $(DEFAULT_LIBDIR)
 TRADER ?= $(DEFAULT_TRADER)
 
-.PHONY: all build install uninstall sync test test-py test-compat test-probe syntax clean help
+.PHONY: all build install uninstall sync test test-py test-compat test-probe syntax syntax-all clean help
 
 all: build
 
@@ -36,6 +36,9 @@ test-probe:
 syntax:
 	$(MAKE) -C compat syntax
 
+syntax-all:
+	$(MAKE) -C compat syntax-all
+
 clean:
 	$(MAKE) -C compat clean
 	$(MAKE) -C probe clean
@@ -50,5 +53,6 @@ help:
 	  'make test-py             Run Python simulator unit tests only' \
 	  'make test-compat         Run ctp.luajit compat integration tests' \
 	  'make test-probe          Run archived vendor protocol probe unit tests' \
-	  'make syntax              Syntax-check compat C++ for both macOS and Linux SDK headers' \
+	  'make syntax              Syntax-check compat C++ for the host SDK header' \
+	  'make syntax-all          Syntax-check compat C++ for both macOS and Linux SDK headers' \
 	  'make clean               Remove build artifacts'

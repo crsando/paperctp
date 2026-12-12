@@ -21,6 +21,7 @@
 #include <locale>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -40,6 +41,8 @@ using Clock = std::chrono::steady_clock;
 struct Pending {
     std::string command;
     std::string order_ref;
+    std::optional<CThostFtdcInputOrderField> input_order;
+    std::optional<CThostFtdcInputOrderActionField> input_action;
 };
 
 struct State {
@@ -55,6 +58,7 @@ struct State {
     std::thread::id worker_id;
     std::string host;
     int port = 0;
+    std::string private_resume = "QUICK";
     std::deque<std::string> outgoing;
     std::unordered_map<int, Pending> pending;
     std::string trading_day;
@@ -110,7 +114,8 @@ struct State {
         }
     }
 
-    bool consume(int id, std::initializer_list<std::string_view> commands, bool last = true) {
+    bool consume(int id, std::initializer_list<std::string_view> commands, bool last = true,
+                 Pending *out = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto entry = pending.find(id);
         if (entry == pending.end()) {
@@ -121,14 +126,17 @@ struct State {
         if (!match) {
             return false;
         }
+        if (out) {
+            *out = last ? std::move(entry->second) : entry->second;
+        }
         if (last) {
             pending.erase(entry);
         }
         return true;
     }
 
-    bool consume(int id, std::string_view command, bool last = true) {
-        return consume(id, {command}, last);
+    bool consume(int id, std::string_view command, bool last = true, Pending *out = nullptr) {
+        return consume(id, {command}, last, out);
     }
 };
 
@@ -189,7 +197,9 @@ Fields split(std::string_view line) {
 }
 
 int queue(State &state, int id, const char *command, std::initializer_list<std::string> fields,
-          std::string order_ref = {}) {
+          std::string order_ref = {},
+          std::optional<CThostFtdcInputOrderField> input_order = std::nullopt,
+          std::optional<CThostFtdcInputOrderActionField> input_action = std::nullopt) {
     if (id < 0) {
         return -1;
     }
@@ -207,16 +217,19 @@ int queue(State &state, int id, const char *command, std::initializer_list<std::
     line += '\n';
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.stopping || !state.connected || state.pending.size() >= max_pending ||
-            state.pending.count(id) != 0) {
+        if (state.stopping || !state.connected || state.pending.count(id) != 0) {
             return -1;
+        }
+        if (state.pending.size() >= max_pending) {
+            return -2;
         }
         if (!order_ref.empty() && std::any_of(state.pending.begin(), state.pending.end(), [&](const auto &entry) {
                 return entry.second.command == command && entry.second.order_ref == order_ref;
             })) {
             return -1;
         }
-        state.pending.emplace(id, Pending{command, std::move(order_ref)});
+        state.pending.emplace(id, Pending{command, std::move(order_ref), std::move(input_order),
+                                          std::move(input_action)});
         state.outgoing.push_back(std::move(line));
     }
     state.wake();
@@ -231,14 +244,16 @@ void set_identity(Record &record, const State &state) {
 }
 
 bool parse_order(const State &state, const Fields &f, std::size_t offset, CThostFtdcOrderField &order) {
-    if (f.size() != offset + 19) return false;
+    if (f.size() != offset + 21) return false;
     const auto *p = f.data() + offset;
     if (p[4].size() != 1 || p[5].size() != 1 || p[9].size() != 1 ||
         p[14].size() != 1 || p[15].size() != 1 || p[16].size() != 1 || p[17].size() != 1 ||
+        p[20].size() != 1 ||
         !decimal(p[6], order.LimitPrice) || !integer(p[7], order.VolumeTotalOriginal) ||
         !integer(p[8], order.VolumeTraded) || order.VolumeTraded < 0 ||
         order.VolumeTraded > order.VolumeTotalOriginal || !integer(p[10], order.RequestID) ||
-        !integer(p[13], order.SessionID) || !decimal(p[18], order.StopPrice)) {
+        !integer(p[13], order.SessionID) || !decimal(p[18], order.StopPrice) ||
+        !integer(p[19], order.FrontID)) {
         return false;
     }
     set_identity(order, state);
@@ -251,11 +266,10 @@ bool parse_order(const State &state, const Fields &f, std::size_t offset, CThost
     set(order.TradingDay, p[12]);
     set(order.InsertDate, p[12]);
     set(order.InsertTime, p[11]);
-    order.FrontID = state.front_id;
     order.Direction = p[4][0];
     order.CombOffsetFlag[0] = p[5][0];
     order.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
-    order.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
+    order.OrderSubmitStatus = p[20][0];
     order.OrderStatus = p[9][0];
     order.VolumeTotal = order.VolumeTotalOriginal - order.VolumeTraded;
     order.OrderPriceType = p[14][0];
@@ -292,12 +306,14 @@ bool parse_trade(const State &state, const Fields &f, std::size_t offset, CThost
 
 bool parse_position(const State &state, const Fields &f, std::size_t offset,
                     CThostFtdcInvestorPositionField &position) {
-    if (f.size() != offset + 8) return false;
+    if (f.size() != offset + 12) return false;
     const auto *p = f.data() + offset;
     int frozen = 0;
     if (p[2].size() != 1 || p[3].size() != 1 || !integer(p[4], position.Position) ||
         !integer(p[5], position.TodayPosition) || !integer(p[6], position.YdPosition) ||
-        !integer(p[7], frozen)) {
+        !integer(p[7], frozen) || !decimal(p[8], position.PositionCost) ||
+        !decimal(p[9], position.OpenCost) || !decimal(p[10], position.UseMargin) ||
+        !decimal(p[11], position.PositionProfit)) {
         return false;
     }
     set_identity(position, state);
@@ -389,7 +405,8 @@ bool response(State &state, const Fields &f) {
     const bool error = f[0] == "ERROR" && f.size() == 5 && integer(f[3], info.ErrorID) && info.ErrorID != 0;
     if (error || (f[0] == "EMPTY" && f.size() == 3)) {
         if (error) set(info.ErrorMsg, f[4]);
-        if (state.consume(id, f[2])) {
+        Pending consumed;
+        if (state.consume(id, f[2], true, &consumed)) {
             const auto &command = f[2];
             state.notify([&](auto &spi) {
                 if (command == "AUTH") spi.OnRspAuthenticate(nullptr, &info, id, true);
@@ -401,8 +418,10 @@ bool response(State &state, const Fields &f) {
                 else if (command == "POSITIONS") spi.OnRspQryInvestorPosition(nullptr, &info, id, true);
                 else if (command == "ORDERS") spi.OnRspQryOrder(nullptr, &info, id, true);
                 else if (command == "TRADES") spi.OnRspQryTrade(nullptr, &info, id, true);
-                else if (command == "INSERT") spi.OnRspOrderInsert(nullptr, &info, id, true);
-                else if (command == "CANCEL") spi.OnRspOrderAction(nullptr, &info, id, true);
+                else if (command == "INSERT")
+                    spi.OnRspOrderInsert(consumed.input_order ? &*consumed.input_order : nullptr, &info, id, true);
+                else if (command == "CANCEL")
+                    spi.OnRspOrderAction(consumed.input_action ? &*consumed.input_action : nullptr, &info, id, true);
                 else spi.OnRspError(&info, id, true);
             });
         }
@@ -494,6 +513,14 @@ public:
     ~Socket() { reset(); }
     Socket(const Socket &) = delete;
     Socket &operator=(const Socket &) = delete;
+    Socket(Socket &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    Socket &operator=(Socket &&other) noexcept {
+        if (this != &other) {
+            reset(other.fd);
+            other.fd = -1;
+        }
+        return *this;
+    }
     void reset(int descriptor = -1) {
         if (fd >= 0) close(fd);
         fd = descriptor;
@@ -510,33 +537,36 @@ bool temporary_error() {
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-void session(State &state) {
-    std::string host;
-    int port = 0;
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        host = state.host;
-        port = state.port;
+void wait_backoff(State &state, int delay_ms) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(delay_ms);
+    while (!state.stopping) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now()).count();
+        if (remaining <= 0) {
+            return;
+        }
+        if (state.wake_read >= 0) {
+            pollfd pfd{state.wake_read, POLLIN, 0};
+            const int ready = poll(&pfd, 1, static_cast<int>(remaining));
+            if (ready > 0 && (pfd.revents & POLLIN)) {
+                state.drain_wake();
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<long long>(remaining, 20)));
+        }
     }
-    if (host.empty() || port == 0) {
-        return;
-    }
+}
+
+Socket connect_front(State &state, const std::string &host, int port, Clock::time_point deadline) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     AddrInfo resolved;
     const std::string port_text = std::to_string(port);
     if (getaddrinfo(host.c_str(), port_text.c_str(), &hints, &resolved.list) != 0) {
-        return;
+        return Socket{};
     }
-    Socket sock;
-    bool connecting = false;
-#ifdef SO_NOSIGPIPE
-    constexpr int send_flags = 0;
-#else
-    constexpr int send_flags = MSG_NOSIGNAL;
-#endif
-    for (const addrinfo *ai = resolved.list; ai != nullptr; ai = ai->ai_next) {
+    for (const addrinfo *ai = resolved.list; ai != nullptr && !state.stopping; ai = ai->ai_next) {
         Socket candidate(socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
         if (candidate.fd < 0 || fcntl(candidate.fd, F_SETFL, O_NONBLOCK) < 0 ||
             fcntl(candidate.fd, F_SETFD, FD_CLOEXEC) < 0) {
@@ -549,21 +579,63 @@ void session(State &state) {
         }
 #endif
         const int rc = connect(candidate.fd, ai->ai_addr, ai->ai_addrlen);
-        if (rc == 0 || errno == EINPROGRESS || errno == EINTR) {
-            connecting = rc < 0;
-            sock.reset(candidate.fd);
-            candidate.fd = -1;
-            break;
+        if (rc == 0) {
+            return candidate;
+        }
+        if (errno != EINPROGRESS && errno != EINTR) {
+            continue;
+        }
+        const auto attempt_limit = ai->ai_next ? std::min(deadline, Clock::now() + std::chrono::seconds(2)) : deadline;
+        while (!state.stopping) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                attempt_limit - Clock::now()).count();
+            if (remaining <= 0) {
+                break;
+            }
+            const int timeout_ms = static_cast<int>(std::min<long long>(remaining, state.wake_read >= 0 ? remaining : 20));
+            pollfd fds[2] = {
+                {candidate.fd, POLLOUT, 0},
+                {state.wake_read, POLLIN, 0},
+            };
+            const nfds_t nfds = state.wake_read >= 0 ? 2 : 1;
+            const int ready = poll(fds, nfds, timeout_ms);
+            if (state.stopping || (ready < 0 && errno != EINTR)) {
+                return Socket{};
+            }
+            if (nfds == 2 && (fds[1].revents & POLLIN)) {
+                state.drain_wake();
+            }
+            if (ready <= 0) {
+                continue;
+            }
+            if (fds[0].revents & (POLLOUT | POLLIN | POLLERR | POLLHUP)) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                if (getsockopt(candidate.fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0) {
+                    return candidate;
+                }
+                break;
+            }
         }
     }
+    return Socket{};
+}
+
+bool session(State &state, const std::string &host, int port) {
+    const auto handshake_deadline = Clock::now() + std::chrono::seconds(5);
+    Socket sock = connect_front(state, host, port, handshake_deadline);
     const int fd = sock.fd;
     if (fd < 0) {
-        return;
+        return false;
     }
-    const auto handshake_deadline = Clock::now() + std::chrono::seconds(5);
+#ifdef SO_NOSIGPIPE
+    constexpr int send_flags = 0;
+#else
+    constexpr int send_flags = MSG_NOSIGNAL;
+#endif
     bool greeted = false;
     std::string incoming;
-    std::string outgoing = "HELLO\t2\n";
+    std::string outgoing = "HELLO\t3\n";
     std::size_t sent = 0;
     while (!state.stopping) {
         int timeout_ms = state.wake_read >= 0 ? -1 : 20;
@@ -571,7 +643,7 @@ void session(State &state) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                 handshake_deadline - Clock::now()).count();
             if (remaining <= 0) {
-                return;
+                return false;
             }
             timeout_ms = static_cast<int>(std::min<long long>(remaining, state.wake_read >= 0 ? remaining : 20));
         }
@@ -589,7 +661,7 @@ void session(State &state) {
         const nfds_t nfds = state.wake_read >= 0 ? 2 : 1;
         const int ready = poll(descriptors, nfds, timeout_ms);
         if (state.stopping || (ready < 0 && errno != EINTR)) {
-            return;
+            return greeted;
         }
         if (nfds == 2 && (descriptors[1].revents & POLLIN)) {
             state.drain_wake();
@@ -597,18 +669,10 @@ void session(State &state) {
         if (ready <= 0) {
             continue;
         }
-        if (connecting && (descriptors[0].revents & (POLLOUT | POLLIN | POLLERR | POLLHUP))) {
-            int error = 0;
-            socklen_t length = sizeof(error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
-                return;
-            }
-            connecting = false;
-        }
-        if (!connecting && (descriptors[0].revents & POLLOUT)) {
+        if (!outgoing.empty() && (descriptors[0].revents & POLLOUT)) {
             const auto count = send(fd, outgoing.data() + sent, outgoing.size() - sent, send_flags);
             if (count < 0 && !temporary_error()) {
-                return;
+                return greeted;
             }
             if (count > 0) {
                 sent += static_cast<std::size_t>(count);
@@ -622,7 +686,7 @@ void session(State &state) {
             char buffer[max_line];
             const auto count = recv(fd, buffer, sizeof(buffer), 0);
             if (count == 0 || (count < 0 && !temporary_error())) {
-                return;
+                return greeted;
             }
             if (count > 0) {
                 incoming.append(buffer, static_cast<std::size_t>(count));
@@ -630,13 +694,13 @@ void session(State &state) {
                 auto newline = incoming.find('\n', pos);
                 while (newline != std::string::npos && !state.stopping) {
                     if (newline - pos >= max_line) {
-                        return;
+                        return greeted;
                     }
                     const std::string_view line(incoming.data() + pos, newline - pos);
                     pos = newline + 1;
                     if (!greeted) {
                         if (line != "OK" || !outgoing.empty()) {
-                            return;
+                            return false;
                         }
                         greeted = true;
                         {
@@ -645,7 +709,7 @@ void session(State &state) {
                         }
                         state.notify([](auto &spi) { spi.OnFrontConnected(); });
                     } else if (!response(state, split(line))) {
-                        return;
+                        return greeted;
                     }
                     newline = incoming.find('\n', pos);
                 }
@@ -653,26 +717,56 @@ void session(State &state) {
                     incoming.erase(0, pos);
                 }
                 if (incoming.size() >= max_line) {
-                    return;
+                    return greeted;
                 }
             }
         } else if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            return;
+            return greeted;
         }
     }
+    return greeted;
 }
 
 void run(const std::shared_ptr<State> &state) {
-    session(*state);
+    std::string host;
+    int port = 0;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        host = state->host;
+        port = state->port;
+    }
+    if (!host.empty() && port != 0) {
+        int backoff_ms = 200;
+        while (!state->stopping) {
+            const bool was_connected = session(*state, host, port);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->connected = false;
+                state->pending.clear();
+                state->outgoing.clear();
+            }
+            state->broker.clear();
+            state->user.clear();
+            state->front_id = 0;
+            state->session_id = 0;
+            if (state->stopping) {
+                break;
+            }
+            state->notify([](auto &spi) { spi.OnFrontDisconnected(disconnected); });
+            if (was_connected) {
+                backoff_ms = 200;
+            }
+            wait_backoff(*state, backoff_ms);
+            backoff_ms = std::min(backoff_ms * 2, 1000);
+        }
+    } else if (!state->stopping) {
+        state->notify([](auto &spi) { spi.OnFrontDisconnected(disconnected); });
+    }
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->connected = false;
         state->pending.clear();
         state->outgoing.clear();
-    }
-    state->notify([](auto &spi) { spi.OnFrontDisconnected(disconnected); });
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
         state->finished = true;
     }
     state->done.notify_all();
@@ -723,6 +817,23 @@ public:
         state_->spi = spi;
     }
 
+#if defined(PAPERCTP_MAC_SDK)
+    void SubscribePrivateTopic(THOST_TE_RESUME_TYPE type, int) override {
+#else
+    void SubscribePrivateTopic(THOST_TE_RESUME_TYPE type) override {
+#endif
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (!state_->started) {
+            if (type == THOST_TERT_RESTART) {
+                state_->private_resume = "RESTART";
+            } else if (type == THOST_TERT_RESUME) {
+                state_->private_resume = "RESUME";
+            } else {
+                state_->private_resume = "QUICK";
+            }
+        }
+    }
+
     void Init() override {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (!state_->started) {
@@ -768,7 +879,15 @@ public:
     }
 
     int ReqUserLogin(CThostFtdcReqUserLoginField *request, int id) override {
-        return request ? queue(*state_, id, "LOGIN", {field(request->BrokerID), field(request->UserID)}) : -1;
+        if (!request) {
+            return -1;
+        }
+        std::string mode;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            mode = state_->private_resume;
+        }
+        return queue(*state_, id, "LOGIN", {field(request->BrokerID), field(request->UserID), mode});
     }
 
     int ReqSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField *request, int id) override {
@@ -836,7 +955,7 @@ public:
             char_field(request->Direction), char_field(request->CombOffsetFlag[0]),
             price_text(request->LimitPrice), std::to_string(request->VolumeTotalOriginal),
             char_field(price_type), char_field(tif), char_field(volume),
-            char_field(condition), price_text(request->StopPrice)}, ref);
+            char_field(condition), price_text(request->StopPrice)}, ref, *request, std::nullopt);
     }
 
     int ReqOrderAction(CThostFtdcInputOrderActionField *request, int id) override {
@@ -844,7 +963,11 @@ public:
             return -1;
         }
         const auto ref = field(request->OrderRef);
-        return queue(*state_, id, "CANCEL", {ref, field(request->OrderSysID)}, ref);
+        const auto front = std::to_string(request->FrontID);
+        const auto session_str = std::to_string(request->SessionID);
+        const std::string dedup = ref.empty() ? std::string{} : (front + ":" + session_str + ":" + ref);
+        return queue(*state_, id, "CANCEL", {front, session_str, ref, field(request->ExchangeID),
+            field(request->OrderSysID)}, dedup, std::nullopt, *request);
     }
 
 private:

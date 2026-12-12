@@ -29,14 +29,21 @@ HOST := $(shell uname -s):$(shell uname -m)
 PREFIX ?= /usr/local
 DESTDIR ?=
 INSTALL_DIR = $(DESTDIR)$(PREFIX)/lib/ctp.luajit/provider/paperctp
+FLAGS_STAMP := $(BUILD)/.build-flags
+BUILD_SIGNATURE := $(CXX)|$(CPPFLAGS)|$(COMMON)|$(CXXFLAGS)|$(LDFLAGS)|$(SDK_ROOT)
+ifeq ($(filter clean uninstall help,$(MAKECMDGOALS)),)
+_FLAGS_SYNC := $(shell mkdir -p "$(BUILD)" && printf '%s\n' '$(BUILD_SIGNATURE)' > "$(FLAGS_STAMP).tmp" && if cmp -s "$(FLAGS_STAMP).tmp" "$(FLAGS_STAMP)"; then rm -f "$(FLAGS_STAMP).tmp"; else mv "$(FLAGS_STAMP).tmp" "$(FLAGS_STAMP)" && rm -f "$(FRAMEWORK_BINARY)" "$(LINUX_LIBRARY)"; fi)
+endif
 
-.PHONY: all mac linux install uninstall syntax syntax-mac syntax-linux clean
+.PHONY: all mac linux install uninstall syntax syntax-all syntax-mac syntax-linux clean
 all: $(if $(filter Darwin:arm64,$(HOST)),mac,$(if $(filter Linux:x86_64,$(HOST)),linux))
 	$(if $(filter Darwin:arm64 Linux:x86_64,$(HOST)),,$(error Unsupported platform $(HOST)))
 
 mac: $(FRAMEWORK_BINARY)
 linux: $(LINUX_LIBRARY)
-syntax: syntax-mac syntax-linux
+syntax: $(if $(filter Darwin:arm64,$(HOST)),syntax-mac,$(if $(filter Linux:x86_64,$(HOST)),syntax-linux))
+	$(if $(filter Darwin:arm64 Linux:x86_64,$(HOST)),,$(error Unsupported platform $(HOST)))
+syntax-all: syntax-mac syntax-linux
 
 install: all
 	install -d -m 0755 "$(INSTALL_DIR)"
@@ -61,14 +68,14 @@ $(LINUX_GEN)/autostub.h: $(LINUX_SDK)/ThostFtdcTraderApi.h tools/gen_autostub.py
 	mkdir -p $(@D)
 	$(PYTHON) tools/gen_autostub.py --header "$<" --out "$@"
 
-$(FRAMEWORK_BINARY): $(SOURCES) $(MAC_GEN)/autostub.h Makefile
+$(FRAMEWORK_BINARY): $(SOURCES) $(MAC_GEN)/autostub.h $(FLAGS_STAMP) Makefile
 	mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(MAC_FLAGS) -dynamiclib $(SOURCES) $(LDFLAGS) \
 		-install_name $(FRAMEWORK_ID) -compatibility_version 1.0.0 -current_version 1.0.0 -o "$@"
 	ln -sfn A $(FRAMEWORK)/Versions/Current
 	ln -sfn Versions/Current/thosttraderapi_se $(FRAMEWORK)/thosttraderapi_se
 
-$(LINUX_LIBRARY): $(SOURCES) $(LINUX_GEN)/autostub.h Makefile
+$(LINUX_LIBRARY): $(SOURCES) $(LINUX_GEN)/autostub.h $(FLAGS_STAMP) Makefile
 	mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(COMMON) $(CXXFLAGS) $(LINUX_FLAGS) -m64 -fPIC -shared $(SOURCES) $(LDFLAGS) \
 		-Wl,-soname,libthosttraderapi_se.so -o "$@"

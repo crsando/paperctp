@@ -7,8 +7,10 @@ Type=simple
 WorkingDirectory=%h/src/paperctp
 Environment=PAPERCTP_LOG_LEVEL=info
 Environment=PAPERCTP_LOG_FORMAT=journal
-ExecStartPre=/usr/bin/mkdir -p %h/.local/share/paperctp
-ExecStart=%h/.local/bin/uv run --no-sync paperctp \
+# 建议局域网部署时设置控制口令，限制 TICK/DAY/STEP 写权限：
+# Environment=PAPERCTP_CONTROL_TOKEN=change-me
+ExecStartPre=/usr/bin/env mkdir -p %h/.local/share/paperctp
+ExecStart=%h/src/paperctp/.venv/bin/paperctp \
     --host 0.0.0.0 \
     --port 18614 \
     --market %h/src/paperctp/fixtures/demo_market.json \

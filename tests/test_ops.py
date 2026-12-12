@@ -97,15 +97,19 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
 
                     # Log in and place one resting order so metrics are non-zero.
                     for line in (
-                        "HELLO\t2\n",
+                        "HELLO\t3\n",
                         "AUTH\t1\t9999\tpaper\tapp\n",
                         "LOGIN\t2\t9999\tpaper\n",
                         "SETTLE\t3\t9999\tpaper\n",
-                        "INSERT\t4\trb2701\t1\t0\t0\t3500\t1\n",
                     ):
                         writer.write(line.encode("ascii"))
                         await writer.drain()
                         await asyncio.wait_for(reader.readline(), 2)
+                    writer.write(b"INSERT\t4\trb2701\t1\t0\t0\t3500\t1\n")
+                    await writer.drain()
+                    # Two-stage ORDER: submitted (stage 1) + accepted (stage 2).
+                    await asyncio.wait_for(reader.readline(), 2)
+                    await asyncio.wait_for(reader.readline(), 2)
 
                     self.assertTrue(await asyncio.to_thread(ping, port))
                     status = await asyncio.to_thread(query_status, port)
@@ -128,6 +132,30 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     writer.close()
                     await writer.wait_closed()
+
+    async def test_control_token_blocks_unauthenticated_mutations(self):
+        market = Market.load(ROOT / "fixtures" / "demo_market.json")
+        market.day = "20270104"
+        with TemporaryDirectory(prefix=".paperctp-check-", dir=ROOT) as directory:
+            replay_path = Path(directory) / "ticks.jsonl"
+            replay_path.write_text(json.dumps({"type": "DAY", "trading_day": "20270105"}) + "\n", encoding="ascii")
+            replay = load_replay(replay_path, market)
+            async with await start_server(0, market, host=LOOPBACK, replay=replay,
+                                          control_token="secret-ops") as server:
+                port = server.sockets[0].getsockname()[1]
+                # Read-only status still succeeds without token.
+                status = await asyncio.to_thread(query_status, port)
+                self.assertEqual(status["trading_day"], "20270104")
+                # Mutating control commands fail without token or with wrong token.
+                with self.assertRaisesRegex(RuntimeError, "Server error 3"):
+                    await asyncio.to_thread(send_step, port)
+                with self.assertRaisesRegex(RuntimeError, "Server error 3"):
+                    await asyncio.to_thread(send_day, "20270106", port, token="wrong")
+                # Valid token authorizes STEP and DAY.
+                stepped = await asyncio.to_thread(send_step, port, token="secret-ops")
+                self.assertEqual(stepped, {"cursor": 1, "trading_day": "20270105", "result": "OK"})
+                rolled = await asyncio.to_thread(send_day, "20270106", port, token="secret-ops")
+                self.assertEqual(rolled, "20270106")
 
 
 class GracefulShutdownTest(unittest.TestCase):
@@ -163,7 +191,7 @@ class GracefulShutdownTest(unittest.TestCase):
 
                 # Keep an idle client open to verify wait_closed() does not hang on Python 3.12+/3.14.
                 idle_sock = socket.create_connection((LOOPBACK, port), timeout=2.0)
-                idle_sock.sendall(b"HELLO\t2\n")
+                idle_sock.sendall(b"HELLO\t3\n")
                 self.assertEqual(idle_sock.recv(16), b"OK\n")
 
                 ctl = subprocess.run(
@@ -178,6 +206,7 @@ class GracefulShutdownTest(unittest.TestCase):
                 stdout, stderr = proc.communicate(timeout=5)
                 self.assertEqual(proc.returncode, 0, stderr)
                 self.assertEqual(stdout, "")
+                self.assertEqual(DEFAULT_HOST, LOOPBACK)
                 self.assertIn(f"<6>listening host={DEFAULT_HOST} ", stderr)
                 self.assertIn("<6>shutdown signal=SIGTERM", stderr)
                 self.assertIn("<6>stopped", stderr)

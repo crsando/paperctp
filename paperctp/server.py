@@ -4,10 +4,13 @@
 import argparse
 import asyncio
 from decimal import Decimal
+import hmac
 import logging
+import os
 import re
 import signal
 import sqlite3
+import sys
 import time
 
 from .exchange import (
@@ -16,7 +19,7 @@ from .exchange import (
 from .log import configure_logging
 from .market import MAX_INT, PRICE, SPLIT_EXCHANGES, Market, Position, parse_quote, trading_day
 
-HOST = "0.0.0.0"
+HOST = "127.0.0.1"
 DEFAULT_HOST = HOST
 DEFAULT_PORT = 18614
 MAX_LINE = 4096
@@ -25,9 +28,9 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@-]{1,80}")
 UNSIGNED = re.compile(r"[0-9]{1,10}")
 ORDER_REF = re.compile(r"[0-9]{1,12}")
 ARG_COUNTS = {
-    "HELLO": (0, 1), "AUTH": (4,), "LOGIN": (3,), "SETTLE": (3,), "ACCOUNT": (3,),
+    "HELLO": (0, 1), "CTL": (2,), "AUTH": (4,), "LOGIN": (3, 4), "SETTLE": (3,), "ACCOUNT": (3,),
     "POSITIONS": (1, 5), "ORDERS": (1, 8), "TRADES": (1, 8),
-    "INSTRUMENT": (2, 5), "DEPTH": (3,), "INSERT": (7, 10, 12), "CANCEL": (3,),
+    "INSTRUMENT": (2, 5), "DEPTH": (3,), "INSERT": (7, 10, 12), "CANCEL": (6,),
     "TICK": (11,), "DAY": (2,), "STEP": (1,), "SETTLEMENTS": (1, 2), "STATUS": (1,),
 }
 MUTATING = {"LOGIN", "INSERT", "CANCEL", "TICK", "DAY", "STEP"}
@@ -52,11 +55,15 @@ def _format_peer(peer):
 
 
 class Session:
-    def __init__(self, exchange, server_stats=None, peer="local"):
+    def __init__(self, exchange, server_stats=None, peer="local", control_token=None):
         self.exchange = exchange
         self.server_stats = server_stats or (lambda: (0, 1))
         self.peer = peer
+        self.control_token = control_token
+        self.control_authorized = control_token is None
+        self.front_id = "1"
         self.session_id = None
+        self.private_mode = "QUICK"
         self.state = "connected"
         self.identity = None
 
@@ -67,9 +74,16 @@ class Session:
     def command(self, command, args):
         exchange = self.exchange
         if command == "HELLO":
-            require(not args or args == ["2"], "1", "Unsupported protocol version")
+            require(not args or args[0] in ("2", "3"), "1", "Unsupported protocol version")
             self.advance("connected", "hello")
             return [("OK",)]
+        if command == "CTL":
+            require(self.state != "connected", "2", "HELLO required")
+            id_, token = args
+            require(self.control_token is None or hmac.compare_digest(token, self.control_token),
+                    "3", "Invalid control token")
+            self.control_authorized = True
+            return [("CTL", id_, "OK")]
         if command == "STATUS":
             require(self.state != "connected", "2", "HELLO required")
             uptime_sec, client_count = self.server_stats()
@@ -87,15 +101,26 @@ class Session:
             self.identity = (broker, user)
             return [(command, *args)]
         if command == "LOGIN":
-            self.check_identity(*args[1:])
+            id_, broker, user, *extra = args
+            private_mode = extra[0] if extra else "QUICK"
+            require(private_mode in ("QUICK", "RESTART", "RESUME"), "1", "Unsupported private stream mode")
+            self.check_identity(broker, user)
             self.advance("authenticated", "logged_in")
             account = exchange.account(self.identity)
             self.session_id = str(exchange.next_session)
             exchange.next_session += 1
-            max_ref = str(max(account.orders, default=0))
-            logger.info("login broker=%s user=%s session=%s day=%s max_ref=%s peer=%s",
-                        self.identity[0], self.identity[1], self.session_id, exchange.day, max_ref, self.peer)
-            return [(command, *args, exchange.day, "1", self.session_id, max_ref)]
+            self.private_mode = private_mode
+            max_ref = str(account.max_order_ref())
+            logger.info("login broker=%s user=%s session=%s day=%s max_ref=%s private=%s peer=%s",
+                        self.identity[0], self.identity[1], self.session_id, exchange.day,
+                        max_ref, private_mode, self.peer)
+            reply = [(command, id_, broker, user, exchange.day, self.front_id, self.session_id, max_ref)]
+            if private_mode in ("RESTART", "RESUME"):
+                for existing in account.orders.values():
+                    reply.append(("ORDER", "", *existing.row()))
+                for trade in account.trades:
+                    reply.append(("TRADE", *trade))
+            return reply
         if command == "SETTLE":
             self.check_identity(*args[1:])
             require(self.state in ("logged_in", "settled"), "2", "Unexpected session state")
@@ -103,6 +128,7 @@ class Session:
             return [(command, *args, exchange.day, clock_time())]
         if command in ("TICK", "DAY", "STEP"):
             require(self.state != "connected", "2", "HELLO required")
+            require(self.control_authorized, "3", "Control authorization required")
             return self.market_command(command, args)
 
         require(self.state == "settled", "2", "Settlement required")
@@ -202,6 +228,19 @@ class Session:
                 self.validate_identifiers(value)
                 require(value == expected, "3", "Identity mismatch")
 
+    def _position_metrics(self, symbol, side, pos):
+        if not pos.volume or pos.basis is None:
+            return Decimal(0), Decimal(0), Decimal(0), Decimal(0)
+        instrument = self.exchange.instruments[symbol]
+        units = pos.volume * instrument.multiplier
+        pos_cost = pos.basis * units
+        open_basis = pos.open_basis if pos.open_basis is not None else pos.basis
+        open_cost = open_basis * units
+        use_margin = pos_cost * instrument.margin_rate
+        mark = self.exchange.marks.get(symbol, pos.basis)
+        profit = (mark - pos.basis) * units * (1 if side == "2" else -1)
+        return pos_cost, open_cost, use_margin, profit
+
     def position_rows(self, symbol_filter, exchange_filter):
         data = []
         positions = self.account.positions
@@ -212,13 +251,20 @@ class Session:
                 continue
             today = positions.get((symbol, side, "1"), Position())
             yesterday = positions.get((symbol, side, "2"), Position())
+            td_metrics = self._position_metrics(symbol, side, today)
+            yd_metrics = self._position_metrics(symbol, side, yesterday)
             if venue in SPLIT_EXCHANGES:
-                buckets = (("1", today.volume, 0, today.frozen), ("2", 0, yesterday.volume, yesterday.frozen))
+                buckets = (
+                    ("1", today.volume, 0, today.frozen, td_metrics),
+                    ("2", 0, yesterday.volume, yesterday.frozen, yd_metrics),
+                )
             else:
-                buckets = (("1", today.volume, yesterday.volume, today.frozen + yesterday.frozen),)
-            for date, td, yd, frozen in buckets:
+                merged = tuple(a + b for a, b in zip(td_metrics, yd_metrics))
+                buckets = (("1", today.volume, yesterday.volume, today.frozen + yesterday.frozen, merged),)
+            for date, td, yd, frozen, metrics in buckets:
                 if td + yd:
-                    data.append((symbol, venue, side, date, str(td + yd), str(td), str(yd), str(frozen)))
+                    data.append((symbol, venue, side, date, str(td + yd), str(td), str(yd), str(frozen),
+                                 *(format(amount, ".2f") for amount in metrics)))
         return data
 
     def insert(self, id_, symbol, ref, direction, offset, price, volume,
@@ -241,8 +287,9 @@ class Session:
             require(condition in LAST_PRICE_TRIGGERS and tif == "3", "1", "Unsupported trigger condition")
             require(stop > 0 and stop % instrument.tick == 0, "1", "Invalid stop price")
         require(request_id(volume) and int(volume) > 0, "1", "Invalid volume")
-        key = int(ref)
-        require(key not in account.orders, "4", "Duplicate order reference")
+        ref_int = int(ref)
+        require(account.find_by_ref(self.front_id, self.session_id, ref_int) is None,
+                "4", "Duplicate order reference")
         quote = exchange.quotes.get(symbol)
         if price_type == "2":
             require(PRICE.fullmatch(price) and Decimal(price) > 0, "1", "Invalid limit price")
@@ -258,7 +305,7 @@ class Session:
         order = Order(symbol, instrument.exchange, ref, str(exchange.next_system), direction, offset,
                       price, int(volume), id_, quote.time if quote else clock_time(), exchange.day,
                       self.session_id, price_type, tif, volume_condition,
-                      condition=condition, stop_price=stop_price)
+                      condition=condition, stop_price=stop_price, front_id=self.front_id, submit_status="3")
         if offset == "0":
             order.margin_unit = risk_price * instrument.multiplier * instrument.margin_rate
             require(account.funds(exchange)[1] >= order.volume * (order.margin_unit + instrument.open_fee),
@@ -273,10 +320,12 @@ class Session:
             exchange.queue_order(order)
         else:
             order.status = "b"
-        account.orders[key] = order
+        account.orders[order.sysid] = order
         exchange.track_order(self.identity, order)
+        submitted = order.submitted_row()
         accepted = order.row()
-        exchange.notify(self.identity, "ACK", accepted)
+        exchange.notify(self.identity, "ACK", submitted)
+        exchange.notify(self.identity, "ORDER", accepted)
         exchange.match(symbol)
         if tif == "1" and order.status in LIVE:
             exchange.release_order(self.identity, order, ioc=True)
@@ -284,17 +333,30 @@ class Session:
         logger.info("order_insert broker=%s user=%s ref=%s sysid=%s symbol=%s dir=%s offset=%s price=%s vol=%d status=%s",
                     self.identity[0], self.identity[1], ref, order.sysid, symbol, direction, offset,
                     price, order.volume, order.status)
-        return [("ORDER", id_, *accepted)]
+        return [("ORDER", id_, *submitted)]
 
-    def cancel(self, id_, ref, sysid):
-        require((ref or sysid) and (not ref or ORDER_REF.fullmatch(ref))
-                and (not sysid or ORDER_REF.fullmatch(sysid)), "1", "Invalid order identifier")
-        orders = self.account.orders
-        if ref:
-            order = orders.get(int(ref))
+    def cancel(self, id_, front_id, session_id, ref, venue, sysid):
+        if sysid:
+            require(ORDER_REF.fullmatch(sysid), "1", "Invalid order identifier")
+            require(venue and re.fullmatch(r"[A-Z0-9]{1,8}", venue), "1", "ExchangeID required with OrderSysID")
+            order = self.account.orders.get(sysid)
+            require(order is not None and order.exchange == venue, "4", "Order not found")
+            if ref:
+                require(ORDER_REF.fullmatch(ref), "1", "Invalid order identifier")
+                require(int(order.ref) == int(ref), "4", "Order not found")
+                if front_id and front_id != "0":
+                    require(order.front_id == front_id, "4", "Order not found")
+                if session_id and session_id != "0":
+                    require(order.session == session_id, "4", "Order not found")
         else:
-            order = next((entry for entry in orders.values() if entry.sysid == sysid), None)
-        require(order is not None and (not sysid or order.sysid == sysid), "4", "Order not found")
+            require(ref and ORDER_REF.fullmatch(ref), "1", "Invalid order identifier")
+            require(request_id(front_id) and int(front_id) > 0
+                    and request_id(session_id) and int(session_id) > 0,
+                    "1", "FrontID and SessionID required with OrderRef")
+            order = self.account.find_by_ref(front_id, session_id, int(ref))
+            require(order is not None, "4", "Order not found")
+            if venue:
+                require(order.exchange == venue, "4", "Order not found")
         require(order.status in LIVE, "4", "Order is no longer open")
         self.exchange.release_order(self.identity, order)
         record = order.row()
@@ -308,7 +370,7 @@ class Session:
         command, *args = fields
         req_id = args[0] if command != "HELLO" and args and request_id(args[0]) else "0"
         safe_command = command if re.fullmatch(r"[A-Z]{1,24}", command) else "UNKNOWN"
-        state, session_id = self.state, self.session_id
+        state, session_id, private_mode = self.state, self.session_id, self.private_mode
         try:
             require(all(char == "\t" or " " <= char <= "~" for char in line), "1", "Invalid characters")
             require(command in ARG_COUNTS, "1", "Unknown command")
@@ -327,7 +389,7 @@ class Session:
                            safe_command, req_id, error.code, error, self.peer)
             return [("ERROR", req_id, safe_command, error.code, str(error))], ()
         except sqlite3.Error as error:
-            self.state, self.session_id = state, session_id
+            self.state, self.session_id, self.private_mode = state, session_id, private_mode
             logger.error("persist_error cmd=%s req_id=%s err=%s peer=%s",
                          safe_command, req_id, error, self.peer)
             return [("ERROR", req_id, safe_command, "7", "Paper state could not be saved")], ()
@@ -353,7 +415,12 @@ class PaperServer:
 
     async def wait_closed(self):
         try:
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+            except asyncio.TimeoutError:
+                for writer in list(self._clients.values()):
+                    writer.transport.abort()
+                await self._server.wait_closed()
         finally:
             self.exchange.close()
 
@@ -379,7 +446,8 @@ def write_rows(writer, responses, peer="unknown"):
         writer.write("".join("\t".join(response) + "\n" for response in responses).encode("ascii"))
 
 
-async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None, replay=()):
+async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None,
+                       replay=(), control_token=None):
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
     started_at = time.monotonic()
@@ -389,7 +457,7 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
 
     async def serve_client(reader, writer):
         peer = _format_peer(writer.get_extra_info("peername"))
-        session = Session(exchange, server_stats=server_stats, peer=peer)
+        session = Session(exchange, server_stats=server_stats, peer=peer, control_token=control_token)
         clients[session] = writer
         logger.debug("client_connect peer=%s clients=%d", peer, len(clients))
         try:
@@ -411,7 +479,7 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
                         if kind == "DAY":
                             if peer_session.state in ("logged_in", "settled"):
                                 write_rows(target, [("DAY", "", *record)], peer_session.peer)
-                        elif peer_session.identity == identity and peer_session.state == "settled":
+                        elif peer_session.identity == identity and peer_session.state in ("logged_in", "settled"):
                             if kind == "TRADE":
                                 write_rows(target, [(kind, *record)], peer_session.peer)
                             elif kind != "ACK" or peer_session is not session:
@@ -436,7 +504,7 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
     return PaperServer(server, exchange, clients)
 
 
-async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST):
+async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, control_token=None):
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     stop_reason = []
@@ -455,11 +523,16 @@ async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST):
             pass
 
     try:
-        async with await start_server(port, market, host=host, state_path=state_path, replay=replay) as server:
+        async with await start_server(port, market, host=host, state_path=state_path,
+                                      replay=replay, control_token=control_token) as server:
             bound_host, bound_port = server.sockets[0].getsockname()[:2]
-            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d",
+            if bound_host not in ("127.0.0.1", "::1", "localhost") and not control_token:
+                logger.warning("control_unauthenticated host=%s hint=set --control-token or PAPERCTP_CONTROL_TOKEN",
+                               bound_host)
+            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d control_auth=%s",
                         bound_host, bound_port, server.exchange.day,
-                        state_path or "memory", len(server.exchange.replay))
+                        state_path or "memory", len(server.exchange.replay),
+                        "token" if control_token else "open")
             await stop_event.wait()
             logger.info("shutdown signal=%s", stop_reason[0] if stop_reason else "stop")
         logger.info("stopped")
@@ -475,6 +548,8 @@ def main():
     parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
     parser.add_argument("--state", help="SQLite state file for one paper server")
     parser.add_argument("--replay", help="JSONL tick/day events advanced with STEP")
+    parser.add_argument("--control-token",
+                        help="Require CTL token before TICK/DAY/STEP (default: PAPERCTP_CONTROL_TOKEN)")
     parser.add_argument("--log-level", choices=("debug", "info", "warn", "warning", "error", "off"),
                         help="Log level (default: PAPERCTP_LOG_LEVEL or info)")
     parser.add_argument("--log-format", choices=("auto", "text", "journal"),
@@ -482,15 +557,28 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    control_token = args.control_token if args.control_token is not None else os.environ.get("PAPERCTP_CONTROL_TOKEN")
+    if control_token == "":
+        control_token = None
+    if control_token is not None and not all(" " <= char <= "~" for char in control_token):
+        parser.error("--control-token must contain printable ASCII characters without tabs or newlines")
     try:
         configure_logging(args.log_level, args.log_format)
         market = Market.load(args.market) if args.market else Market()
         replay = load_replay(args.replay, market) if args.replay else ()
-        asyncio.run(serve(args.port, market, args.state, replay, host=args.host))
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"error: could not load paper simulator configuration: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
+    try:
+        asyncio.run(serve(args.port, market, args.state, replay, host=args.host, control_token=control_token))
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as error:
-        parser.error(f"Could not start paper simulator: {error}")
+    except (OSError, ValueError, sqlite3.Error) as error:
+        logger.error("startup_or_io_error err=%s", error)
+        raise SystemExit(1) from None
+    except Exception:
+        logger.exception("fatal_server_error")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

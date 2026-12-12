@@ -8,7 +8,8 @@ ffi.cdef("int usleep(unsigned int);")
 local port = tonumber(arg[1])
 assert(port and port % 1 == 0 and port >= 1 and port <= 65535, "expected a TCP port")
 local config = {
-    front_addr = "tcp://127.0.0.1:" .. port,
+    -- Exercise dual-stack hostname resolution (localhost -> ::1 fallback to 127.0.0.1).
+    front_addr = "tcp://localhost:" .. port,
     broker = "9999",
     user = "paper",
     pass = "paper",
@@ -26,7 +27,7 @@ local function step(index, day)
     local done = false
     uv.tcp_connect(socket, "127.0.0.1", port, function(err)
         assert(not err, err)
-        uv.write(socket, "HELLO\nSTEP\t90\n")
+        uv.write(socket, "HELLO\t3\nSTEP\t90\n")
         uv.read_start(socket, function(read_error, data)
             assert(not read_error, read_error)
             if data then response = response .. data end
@@ -40,22 +41,48 @@ local function step(index, day)
     assert(response == "OK\nSTEP\t90\t" .. index .. "\t" .. day .. "\tOK\n", response)
 end
 
-local function wait_for(name, request_id, expected_error)
-    local deadline = uv.hrtime() + 3000000000
+local function wait_for(name, request_id, expected_error, allow_disconnect)
+    local deadline = uv.hrtime() + 5000000000
     repeat
         local event = trader:recv(false)
         if event then
             local matches = event.func_name == name and (not request_id or event.req_id == request_id)
             local code = event.rsp_info and event.rsp_info.ErrorID or 0
-            assert(code == (matches and expected_error or 0),
-                event.func_name .. ": " .. (event.rsp_info and event.rsp_info.ErrorMsg or ""))
-            assert(event.func_name ~= "OnFrontDisconnected", "paper front disconnected")
-            if matches then return event end
+            if event.func_name == "OnFrontDisconnected" then
+                if matches then return event end
+                assert(allow_disconnect, "paper front disconnected")
+            else
+                assert(code == (matches and expected_error or 0),
+                    event.func_name .. ": " .. (event.rsp_info and event.rsp_info.ErrorMsg or ""))
+                if matches then return event end
+            end
         else
             ffi.C.usleep(10000)
         end
     until uv.hrtime() >= deadline
     error("timed out waiting for " .. name .. " in state " .. tostring(trader:state()))
+end
+
+local function wait_two_stage(book, expected_ref, expected_status)
+    local submitted = wait_for("OnRtnOrder").field
+    assert(submitted.OrderRef == expected_ref, "stage 1 OrderRef mismatch")
+    assert(submitted.OrderSysID == "", "stage 1 OrderSysID must be empty")
+    assert(submitted.OrderSubmitStatus == ctp.THOST_FTDC_OSS_InsertSubmitted, "stage 1 submit status")
+    assert(submitted.OrderStatus == ctp.THOST_FTDC_OST_Unknown, "stage 1 order status")
+    if book then
+        local o = assert(book:on_rtn_order(submitted))
+        assert(o.state == "submitted" and not o.terminal and not o.order_sys_id)
+    end
+    local accepted = wait_for("OnRtnOrder").field
+    assert(accepted.OrderRef == expected_ref, "stage 2 OrderRef mismatch")
+    assert(accepted.OrderSysID ~= "", "stage 2 OrderSysID must be assigned")
+    assert(accepted.OrderSubmitStatus == ctp.THOST_FTDC_OSS_Accepted, "stage 2 submit status")
+    assert(accepted.OrderStatus == string.byte(expected_status or "3"), "stage 2 order status")
+    if book then
+        local o = assert(book:on_rtn_order(accepted))
+        assert(o.state == "working" and not o.terminal and o.order_sys_id == accepted.OrderSysID)
+    end
+    return submitted, accepted
 end
 
 local function query(name, filter)
@@ -69,13 +96,59 @@ local function query(name, filter)
     until false
 end
 
+if arg[2] == "--reconnect" then
+    local ok, err = pcall(function ()
+        wait_for("OnFrontConnected")
+        wait_for("OnRspAuthenticate")
+        local login1 = wait_for("OnRspUserLogin").field
+        wait_for("OnRspSettlementInfoConfirm")
+        assert(trader:is_ready())
+        io.write("READY_FOR_RESTART\n")
+        io.flush()
+        -- Same trader instance must observe disconnect and automatically reconnect after server restart.
+        wait_for("OnFrontDisconnected", nil, nil, true)
+        wait_for("OnFrontConnected", nil, nil, true)
+        wait_for("OnRspAuthenticate", nil, nil, true)
+        local login2 = wait_for("OnRspUserLogin", nil, nil, true).field
+        assert(login2.SessionID ~= login1.SessionID)
+        -- Private stream RESTART replays existing day orders/trades before settlement confirm completes.
+        local replayed_orders, replayed_trades = 0, 0
+        local deadline = uv.hrtime() + 5000000000
+        local settled = false
+        while not settled and uv.hrtime() < deadline do
+            local event = trader:recv(false)
+            if event then
+                if event.func_name == "OnRtnOrder" then
+                    replayed_orders = replayed_orders + 1
+                elseif event.func_name == "OnRtnTrade" then
+                    replayed_trades = replayed_trades + 1
+                elseif event.func_name == "OnRspSettlementInfoConfirm" then
+                    assert(not event.rsp_info or event.rsp_info.ErrorID == 0)
+                    settled = true
+                end
+            else
+                ffi.C.usleep(10000)
+            end
+        end
+        assert(settled and replayed_orders >= 1 and replayed_trades >= 1,
+            string.format("expected RESTART replay (orders=%d trades=%d settled=%s)",
+                replayed_orders, replayed_trades, tostring(settled)))
+        assert(trader:is_ready())
+        assert(#query("QryOrder") >= 1 and #query("QryTrade") >= 1)
+        print("CTP same-instance auto-reconnect and RESTART private stream replay confirmed")
+    end)
+    trader:stop()
+    assert(ok, err)
+    os.exit(0)
+end
+
 local ok, err = pcall(function ()
     wait_for("OnFrontConnected")
     wait_for("OnRspAuthenticate")
     local login = wait_for("OnRspUserLogin").field
     wait_for("OnRspSettlementInfoConfirm")
     assert(trader:is_ready() and login.SessionID > 0 and #login.TradingDay == 8)
-    print("CTP login and settlement confirmed")
+    print("CTP login and settlement confirmed over localhost dual-stack fallback")
 
     local req, req_error = trader:req("QryTradingAccount", {})
     assert(req > 0, req_error)
@@ -83,7 +156,7 @@ local ok, err = pcall(function ()
     assert(account.is_last and account.field.AccountID == "paper" and account.field.Available > 0)
     print("CTP paper account query returned funds")
 
-    -- Server-side validation returns structured OnRspOrderInsert errors instead of -1.
+    -- Server-side validation returns structured OnRspOrderInsert errors with echoed InputOrder field.
     local bad_ref = assert(trader:next_order_ref())
     local bad_req = trader:req("OrderInsert", {
         InstrumentID = "rb2701", OrderRef = bad_ref, Direction = ctp.THOST_FTDC_D_Buy,
@@ -93,26 +166,42 @@ local ok, err = pcall(function ()
         ContingentCondition = ctp.THOST_FTDC_CC_Immediately,
     })
     assert(bad_req > 0)
-    wait_for("OnRspOrderInsert", bad_req, 1)
+    local bad_rsp = wait_for("OnRspOrderInsert", bad_req, 1)
+    assert(bad_rsp.field and bad_rsp.field.OrderRef == bad_ref and bad_rsp.field.InstrumentID == "rb2701")
 
     local book = order_book.new()
     book:on_login(login.FrontID, login.SessionID, login.TradingDay)
     local id = assert(trader:order_insert("rb2701", 3500, 1, "0"))
-    local resting = wait_for("OnRtnOrder").field
-    assert(resting.OrderRef == id.OrderRef and resting.OrderSysID ~= "")
+    local _, resting = wait_two_stage(book, id.OrderRef, "3")
     assert(resting.SessionID == login.SessionID and resting.FrontID == login.FrontID)
-    assert(resting.OrderStatus == string.byte("3") and resting.VolumeTotalOriginal == 1)
-    local order = assert(book:on_rtn_order(resting))
-    assert(not order.terminal)
+    assert(resting.VolumeTotalOriginal == 1)
 
-    local cancel, cancel_error = trader:order_cancel(resting)
-    assert(cancel > 0, cancel_error)
+    -- Mismatched SessionID or ExchangeID cancel must fail with echoed InputOrderAction field.
+    local bad_cancel_req = assert(trader:req("OrderAction", {
+        InstrumentID = "rb2701", ActionFlag = ctp.THOST_FTDC_AF_Delete,
+        FrontID = login.FrontID, SessionID = login.SessionID + 99, OrderRef = resting.OrderRef,
+    }))
+    local bad_cancel = wait_for("OnRspOrderAction", bad_cancel_req, 4)
+    assert(bad_cancel.field and bad_cancel.field.OrderRef == resting.OrderRef)
+    local bad_exch_req = assert(trader:req("OrderAction", {
+        InstrumentID = "rb2701", ActionFlag = ctp.THOST_FTDC_AF_Delete,
+        ExchangeID = "DCE", OrderSysID = resting.OrderSysID,
+    }))
+    local bad_exch = wait_for("OnRspOrderAction", bad_exch_req, 4)
+    assert(bad_exch.field and bad_exch.field.OrderSysID == resting.OrderSysID)
+
+    -- Cancel by FrontID+SessionID+OrderRef succeeds.
+    local cancel_by_ref = assert(trader:req("OrderAction", {
+        InstrumentID = "rb2701", ActionFlag = ctp.THOST_FTDC_AF_Delete,
+        FrontID = resting.FrontID, SessionID = resting.SessionID, OrderRef = resting.OrderRef,
+    }))
+    assert(cancel_by_ref > 0)
     local canceled = wait_for("OnRtnOrder").field
     assert(canceled.OrderRef == resting.OrderRef and canceled.OrderSysID == resting.OrderSysID)
     assert(canceled.OrderStatus == string.byte("5") and canceled.VolumeTraded == 0)
-    order = assert(book:on_rtn_order(canceled))
+    local order = assert(book:on_rtn_order(canceled))
     assert(order.terminal and order.state == "canceled")
-    print("CTP order rested, then canceled through the original order book")
+    print("CTP two-stage OnRtnOrder, non-null rejection fields, and Front+Session+Ref cancel confirmed")
 
     local catalog = query("QryInstrument")
     assert(#catalog > 2)
@@ -127,20 +216,19 @@ local ok, err = pcall(function ()
     local missing = wait_for("OnRspQryDepthMarketData", req, 5)
     assert(missing.is_last and not missing.field and missing.rsp_info.ErrorMsg == "No market data configured")
     local positions = query("QryInvestorPosition")
-    assert(#positions == 2 and #query("QryTrade") == 0)
-    print("CTP contract catalog, positions, depth and missing-quote response confirmed")
+    assert(#positions == 2 and positions[1].PositionCost > 0 and positions[1].UseMargin > 0 and #query("QryTrade") == 0)
+    print("CTP contract catalog, positions with cost/margin, depth and missing-quote response confirmed")
 
     local function fill(symbol, price, volume, offset, expected_price, expected_volume, expected_status)
         local id = assert(trader:order_insert(symbol, price, volume, offset))
-        local accepted = wait_for("OnRtnOrder").field
-        assert(accepted.OrderRef == id.OrderRef and accepted.OrderStatus == string.byte("3"))
-        assert(book:on_rtn_order(accepted))
+        local _, accepted = wait_two_stage(book, id.OrderRef, "3")
         local trade = wait_for("OnRtnTrade").field
         assert(trade.OrderSysID == accepted.OrderSysID and trade.ExchangeID == accepted.ExchangeID)
         assert(trade.Volume == expected_volume and trade.Price == expected_price and #trade.TradeID > 0)
         assert(book:on_rtn_trade(trade))
         local updated = wait_for("OnRtnOrder").field
         assert(updated.OrderStatus == string.byte(expected_status) and updated.VolumeTraded == expected_volume)
+        assert(book:on_rtn_order(updated))
         return updated
     end
 
@@ -167,7 +255,8 @@ local ok, err = pcall(function ()
     positions = query("QryInvestorPosition", by_symbol)
     assert(#positions == 1 and positions[1].Position == 1 and positions[1].LongFrozen == 1)
     local overclose = assert(trader:order_insert("m2701", 2901, 1, "3"))
-    wait_for("OnRspOrderInsert", overclose.RequestID, 6)
+    local overclose_rsp = wait_for("OnRspOrderInsert", overclose.RequestID, 6)
+    assert(overclose_rsp.field and overclose_rsp.field.OrderRef == overclose.OrderRef)
     assert(trader:order_cancel(close) > 0)
     wait_for("OnRtnOrder")
     positions = query("QryInvestorPosition", by_symbol)
@@ -185,12 +274,11 @@ local ok, err = pcall(function ()
         ContingentCondition = condition,
     })
     assert(stop_request > 0)
-    local stop = wait_for("OnRtnOrder").field
-    assert(stop.OrderRef == stop_ref and stop.OrderStatus == string.byte("b"))
+    local _, stop = wait_two_stage(book, stop_ref, "b")
     assert(stop.StopPrice == 3900.4 and stop.ContingentCondition == condition)
     local index = assert(trader:order_insert("IF2701", 3900.4, 2, "0"))
-    local pending = wait_for("OnRtnOrder").field
-    assert(pending.OrderRef == index.OrderRef and pending.VolumeTraded == 0)
+    local _, pending = wait_two_stage(book, index.OrderRef, "3")
+    assert(pending.VolumeTraded == 0)
     local first_trade
     for tick, price in ipairs({3900.2, 3900.4}) do
         step(tick, login.TradingDay)
@@ -218,7 +306,23 @@ local ok, err = pcall(function ()
     wait_for("OnFrontConnected")
     wait_for("OnRspAuthenticate")
     local reconnected = wait_for("OnRspUserLogin").field
-    wait_for("OnRspSettlementInfoConfirm")
+    -- RESTART private stream replays day orders and trades before OnRspSettlementInfoConfirm.
+    local replayed_orders, replayed_trades = 0, 0
+    local settled = false
+    local deadline = uv.hrtime() + 5000000000
+    while not settled and uv.hrtime() < deadline do
+        local ev = trader:recv(false)
+        if ev then
+            if ev.func_name == "OnRtnOrder" then replayed_orders = replayed_orders + 1
+            elseif ev.func_name == "OnRtnTrade" then replayed_trades = replayed_trades + 1
+            elseif ev.func_name == "OnRspSettlementInfoConfirm" then settled = true
+            end
+        else
+            ffi.C.usleep(10000)
+        end
+    end
+    assert(settled and replayed_orders == 6 and replayed_trades == 6,
+        string.format("expected 6 orders and 6 trades replayed, got %d/%d", replayed_orders, replayed_trades))
     assert(reconnected.SessionID ~= login.SessionID and tonumber(reconnected.MaxOrderRef) == tonumber(index.OrderRef))
     local filter = { InstrumentID = "IF2701" }
     local recovered = query("QryOrder", filter)
@@ -229,24 +333,24 @@ local ok, err = pcall(function ()
 
     local ioc = assert(trader:order_insert("IF2701", 0, 2, "0"))
     assert(tonumber(ioc.OrderRef) > tonumber(index.OrderRef))
-    local accepted = wait_for("OnRtnOrder").field
+    local _, accepted = wait_two_stage(book, ioc.OrderRef, "3")
     assert(accepted.OrderPriceType == ctp.THOST_FTDC_OPT_LastPrice and accepted.TimeCondition == ctp.THOST_FTDC_TC_IOC)
     local trade = wait_for("OnRtnTrade").field
     assert(trade.OrderRef == ioc.OrderRef and trade.Volume == 1 and trade.Price == 3900.4)
     assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("1"))
     assert(wait_for("OnRtnOrder").field.OrderStatus == string.byte("2"))
-    print("CTP reconnect recovered original session and history, and LastPrice IOC expired the unfilled lot")
+    print("CTP reconnect replayed private stream, recovered history, and LastPrice IOC expired the unfilled lot")
 
     local gfd = assert(trader:order_insert("IF2701", 3900, 1, "0"))
-    assert(wait_for("OnRtnOrder").field.OrderRef == gfd.OrderRef)
+    wait_two_stage(book, gfd.OrderRef, "3")
     local next_day = "20270105"
     step(3, next_day)
     local expired = wait_for("OnRtnOrder").field
     assert(expired.OrderRef == gfd.OrderRef and expired.OrderStatus == string.byte("5"))
     assert(expired.TradingDay == login.TradingDay)
-    local settled = assert(query("QryTradingAccount")[1])
-    assert(settled.TradingDay == next_day and settled.PositionProfit == 0 and settled.FrozenMargin == 0)
-    assert(settled.PreBalance == settled.Balance)
+    local settled_acct = assert(query("QryTradingAccount")[1])
+    assert(settled_acct.TradingDay == next_day and settled_acct.PositionProfit == 0 and settled_acct.FrozenMargin == 0)
+    assert(settled_acct.PreBalance == settled_acct.Balance)
     -- Day roll archives prior day orders and trades, matching real CTP intraday queries.
     assert(#query("QryOrder", filter) == 0 and #query("QryTrade", filter) == 0)
     step(4, next_day)

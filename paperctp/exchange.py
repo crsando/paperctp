@@ -78,6 +78,8 @@ class Order:
     condition: str = "1"
     stop_price: str = "0"
     priority: int = 0
+    front_id: str = "1"
+    submit_status: str = "3"
 
     @property
     def remaining(self):
@@ -91,7 +93,14 @@ class Order:
         return (self.symbol, self.exchange, self.ref, self.sysid, self.direction,
                 self.offset, self.price, str(self.volume), str(self.traded), self.status,
                 self.request, self.time, self.day, self.session, self.price_type, self.tif,
-                self.volume_condition, self.condition, self.stop_price)
+                self.volume_condition, self.condition, self.stop_price, self.front_id,
+                self.submit_status)
+
+    def submitted_row(self):
+        return (self.symbol, self.exchange, self.ref, "", self.direction,
+                self.offset, self.price, str(self.volume), "0", "a",
+                self.request, self.time, self.day, self.session, self.price_type, self.tif,
+                self.volume_condition, self.condition, self.stop_price, self.front_id, "0")
 
 
 @dataclass
@@ -154,6 +163,15 @@ class Account:
         for key, size in order.reserved:
             self.positions[key].frozen += size
 
+    def find_by_ref(self, front_id, session_id, ref_int):
+        for order in self.orders.values():
+            if order.front_id == front_id and order.session == session_id and int(order.ref) == ref_int:
+                return order
+        return None
+
+    def max_order_ref(self):
+        return max((int(order.ref) for order in self.orders.values()), default=0)
+
     def fill(self, order, instrument, price, size):
         order.traded += size
         order.status = "0" if not order.remaining else "1"
@@ -161,8 +179,12 @@ class Account:
         if order.offset == "0":
             position = self.positions.setdefault((order.symbol, order.open_side, "1"), Position())
             cost = (position.basis if position.basis is not None else price) * position.volume
+            prev_open = position.open_basis if position.open_basis is not None else (
+                position.basis if position.basis is not None else price)
+            open_cost = prev_open * position.volume
             position.volume += size
             position.basis = (cost + price * size) / position.volume
+            position.open_basis = (open_cost + price * size) / position.volume
             fee = size * instrument.open_fee
         else:
             fee = ZERO
@@ -190,8 +212,14 @@ class Exchange:
         self.instruments = market.instruments
         self.quotes = {symbol: replace(quote) for symbol, quote in market.quotes.items()}
         self.marks = {symbol: quote.last for symbol, quote in self.quotes.items()}
+        self.initial_marks = dict(self.marks)
+        for (symbol, side, _), seed in market.positions.items():
+            if seed.volume and seed.basis is None and symbol not in self.initial_marks:
+                raise ValueError(f"Starting position {symbol} ({side}) requires an explicit price or initial quote")
         self.accounts = {}
         self.active_orders = {}
+        if market.day is None and replay and replay[0][0] == "DAY":
+            raise ValueError("Replay starting with DAY requires an explicit trading_day")
         first_tick_day = replay[0][1] if replay and replay[0][0] == "TICK" else None
         self.day = market.day or first_tick_day or datetime.now(timezone.utc).strftime("%Y%m%d")
         self.initial_day = self.day
@@ -259,18 +287,25 @@ class Exchange:
                 if seed.volume:
                     date = date if self.day == self.initial_day else "2"
                     key = (symbol, side, date)
-                    basis = seed.basis if seed.basis is not None else self.marks.get(symbol)
-                    self.merge(positions.setdefault(key, Position()), seed.volume, basis)
+                    basis = seed.basis if seed.basis is not None else self.initial_marks.get(symbol)
+                    open_basis = seed.open_basis if seed.open_basis is not None else basis
+                    self.merge(positions.setdefault(key, Position()), seed.volume, basis, open_basis)
             cash = self.market.starting_cash
             self.accounts[identity] = Account(cash, positions, pre_balance=cash)
         return self.accounts[identity]
 
     @staticmethod
-    def merge(position, size, basis):
+    def merge(position, size, basis, open_basis=None):
+        if open_basis is None:
+            open_basis = basis
         if not position.volume or position.basis is None:
             position.basis = basis
         elif basis is not None:
             position.basis = (position.basis * position.volume + basis * size) / (position.volume + size)
+        if not position.volume or position.open_basis is None:
+            position.open_basis = open_basis
+        elif open_basis is not None:
+            position.open_basis = (position.open_basis * position.volume + open_basis * size) / (position.volume + size)
         position.volume += size
 
     def notify(self, identity, kind, record):
@@ -325,7 +360,9 @@ class Exchange:
                     sign = 1 if direction == "0" else -1
                     variation = (quote.last - opposite) * instrument.multiplier * sign
                     available = account.funds(self)[1]
-                    if held + size > MAX_INT or available + (order.margin_unit - margin + variation) * size < 0:
+                    released = ((order.margin_unit + instrument.open_fee) * (order.remaining - size)
+                                if order.tif == "1" else ZERO)
+                    if held + size > MAX_INT or available + released + (order.margin_unit - margin + variation) * size < 0:
                         self.release_order(identity, order, ioc=order.tif == "1")
                         self.notify(identity, "ORDER", order.row())
                         continue
@@ -368,8 +405,12 @@ class Exchange:
                     position.basis = quote.last
         self.match(symbol)
 
-    def roll(self, day):
+    def roll(self, day, *, from_replay=False):
         require(day > self.day, "1", "Trading day must move forward")
+        if not from_replay and self.cursor < len(self.replay):
+            next_kind, next_day, _, _ = self.replay[self.cursor]
+            require(next_kind == "DAY" and day < next_day,
+                    "1", "Manual trading day roll conflicts with pending replay events")
         for identity, account in self.accounts.items():
             for order in account.orders.values():
                 if order.status in LIVE:
@@ -383,10 +424,12 @@ class Exchange:
             positions = {}
             for (symbol, side, _), position in account.positions.items():
                 if position.volume:
+                    open_basis = position.open_basis if position.open_basis is not None else position.basis
                     basis = position.basis
                     if self.market.mark_on_roll:
                         basis = self.marks.get(symbol, basis)
-                    self.merge(positions.setdefault((symbol, side, "2"), Position()), position.volume, basis)
+                    self.merge(positions.setdefault((symbol, side, "2"), Position()),
+                               position.volume, basis, open_basis)
             account.positions = positions
             account.orders.clear()
             account.trades.clear()
@@ -400,7 +443,7 @@ class Exchange:
             return False
         kind, day, symbol, quote = self.replay[self.cursor]
         if kind == "DAY":
-            self.roll(day)
+            self.roll(day, from_replay=True)
         else:
             self.tick(day, symbol, quote)
         self.cursor += 1
@@ -426,21 +469,23 @@ class Exchange:
                              account.pre_balance, [(key, asdict(pos)) for key, pos in account.positions.items()],
                              [asdict(order) for order in account.orders.values()], account.trades,
                              account.settlements))
-        return json.dumps({"version": 1, "config": self.config, "day": self.day,
+        return json.dumps({"version": 2, "config": self.config, "day": self.day,
                            "initial_day": self.initial_day, "cursor": self.cursor,
                            "ids": [self.next_session, self.next_system, self.next_trade, self.next_priority],
                            "quotes": {symbol: asdict(quote) for symbol, quote in self.quotes.items()},
-                           "marks": self.marks, "accounts": accounts}, default=lambda value: format(value, "f"))
+                           "marks": self.marks, "initial_marks": self.initial_marks,
+                           "accounts": accounts}, default=lambda value: format(value, "f"))
 
     def restore(self, payload):
         state = json.loads(payload)
-        if state["version"] != 1 or state["config"] != self.config:
+        if state["version"] != 2 or state["config"] != self.config:
             raise ValueError("State file requires the original market and replay configuration")
         self.day, self.initial_day, self.cursor = state["day"], state["initial_day"], state["cursor"]
         self.next_session, self.next_system, self.next_trade, self.next_priority = state["ids"]
         self.quotes = {symbol: parse_quote(symbol, self.instruments[symbol], row)
                        for symbol, row in state["quotes"].items()}
         self.marks = {symbol: Decimal(price) for symbol, price in state["marks"].items()}
+        self.initial_marks = {symbol: Decimal(price) for symbol, price in state.get("initial_marks", {}).items()}
         self.accounts = {}
         self.active_orders = {}
         for identity, cash, fee, profit, pre_balance, positions, orders, trades, settlements in state["accounts"]:
@@ -450,12 +495,14 @@ class Exchange:
             for key, row in positions:
                 if row["basis"] is not None:
                     row["basis"] = Decimal(row["basis"])
+                if row.get("open_basis") is not None:
+                    row["open_basis"] = Decimal(row["open_basis"])
                 account.positions[tuple(key)] = Position(**row)
             for row in orders:
                 row["margin_unit"] = Decimal(row["margin_unit"])
                 row["reserved"] = [(tuple(key), size) for key, size in row["reserved"]]
                 order = Order(**row)
-                account.orders[int(row["ref"])] = order
+                account.orders[order.sysid] = order
                 if order.status in LIVE:
                     self.track_order(identity_key, order)
             account.trades = [tuple(trade) for trade in trades]

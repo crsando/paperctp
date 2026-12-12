@@ -16,10 +16,16 @@ SDK_LIBS = -L"$(abspath $(CTP_SDK))" -lthosttraderapi_se -Wl,-rpath,"$(abspath $
 SDK_DESCRIPTION = Linux x86-64 CTP 6.7.10 shared library (SDK default mode)
 endif
 
+FLAGS_STAMP := .probe.flags
+BUILD_SIGNATURE := $(CXX)|$(abspath $(CTP_SDK))|$(CPPFLAGS)|$(CXXFLAGS)|$(LDFLAGS)|$(LDLIBS)
+ifeq ($(filter clean help,$(MAKECMDGOALS)),)
+_FLAGS_SYNC := $(shell printf '%s\n' '$(BUILD_SIGNATURE)' > "$(FLAGS_STAMP).tmp" && if cmp -s "$(FLAGS_STAMP).tmp" "$(FLAGS_STAMP)"; then rm -f "$(FLAGS_STAMP).tmp"; else mv "$(FLAGS_STAMP).tmp" "$(FLAGS_STAMP)" && rm -f ctp_trader_probe; fi)
+endif
+
 .PHONY: all help clean
 all: ctp_trader_probe
 
-ctp_trader_probe: ctp_trader_probe.cpp Makefile
+ctp_trader_probe: ctp_trader_probe.cpp $(FLAGS_STAMP) Makefile
 	$(if $(SDK_DESCRIPTION),,$(error Unsupported platform $(UNAME_S)/$(UNAME_M); see make help))
 	$(CXX) $(CPPFLAGS) $(SDK_CPPFLAGS) -DPAPERCTP_PROJECT_DIR='"$(CURDIR)"' $(CXXFLAGS) $(SDK_CXXFLAGS) -std=c++17 -pthread $< $(LDFLAGS) $(SDK_LIBS) $(LDLIBS) -o $@
 
@@ -32,4 +38,4 @@ help:
 	  './ctp_trader_probe --help   Show probe arguments'
 
 clean:
-	$(RM) ctp_trader_probe
+	$(RM) ctp_trader_probe $(FLAGS_STAMP) $(FLAGS_STAMP).tmp

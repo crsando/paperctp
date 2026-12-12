@@ -8,8 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from paperctp.exchange import load_replay
-from paperctp.market import Market, parse_quote
+from paperctp.exchange import Exchange, load_replay
+from paperctp.market import Market, Position, parse_quote
 from paperctp.server import MAX_LINE, start_server
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,27 +64,53 @@ class PaperServerCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row[2], "0")
             row = await self.receive()
 
-    async def login(self, connection=None, *, broker="9999", user="paper", max_ref="0"):
-        self.assertEqual(await self.request("HELLO", "2", connection=connection), ["OK"])
+    async def login(self, connection=None, *, broker="9999", user="paper", max_ref="0", private_mode=None):
+        self.assertEqual(await self.request("HELLO", "3", connection=connection), ["OK"])
         auth = ["AUTH", "1", broker, user, "paper-app"]
         self.assertEqual(await self.request(*auth, connection=connection), auth)
-        login = await self.request("LOGIN", "2", broker, user, connection=connection)
+        login_args = ["LOGIN", "2", broker, user]
+        if private_mode is not None:
+            login_args.append(private_mode)
+        login = await self.request(*login_args, connection=connection)
         self.assertEqual(login[:4], ["LOGIN", "2", broker, user])
         day, front, session, reported_ref = login[4:]
         self.assertRegex(day, r"^[0-9]{8}$")
         self.assertGreater(int(front), 0)
         self.assertGreater(int(session), 0)
         self.assertEqual(reported_ref, max_ref)
+        if private_mode in ("RESTART", "RESUME"):
+            return session
         settle = await self.request("SETTLE", "3", broker, user, connection=connection)
         self.assertEqual(settle[:5], ["SETTLE", "3", broker, user, day])
         self.assertRegex(settle[5], r"^[0-9]{2}:[0-9]{2}:[0-9]{2}$")
         self.assertEqual(len(settle), 6)
         return session
 
+    async def insert_two_stage(self, id_, symbol, ref, direction, offset, price, volume, *extra,
+                               connection=None, expected_status="3"):
+        reader = connection[0] if connection else None
+        submitted = await self.request("INSERT", id_, symbol, ref, direction, offset, price, volume,
+                                       *extra, connection=connection)
+        self.assertEqual(submitted[0:2], ["ORDER", id_])
+        self.assertEqual(len(submitted), 23)
+        self.assertEqual(submitted[5], "")
+        self.assertEqual(submitted[10:12], ["0", "a"])
+        self.assertEqual(submitted[21:23], ["1", "0"])
+        accepted = await self.receive(reader)
+        self.assertEqual(accepted[0:2], ["ORDER", ""])
+        self.assertEqual(len(accepted), 23)
+        self.assertTrue(accepted[5].isdecimal())
+        self.assertEqual(accepted[2:5], submitted[2:5])
+        self.assertEqual(accepted[6:10], submitted[6:10])
+        self.assertEqual(accepted[10:12], ["0", expected_status])
+        self.assertEqual(accepted[12:21], submitted[12:21])
+        self.assertEqual(accepted[21:23], ["1", "3"])
+        return accepted
+
 
 class PaperServerTest(PaperServerCase):
     async def test_order_lifecycle(self):
-        await self.login()
+        session = await self.login()
         account = await self.request("ACCOUNT", "4", "9999", "paper")
         self.assertEqual(account[:4], ["ACCOUNT", "4", "9999", "paper"])
         self.assertEqual(len(account), 13)
@@ -98,25 +124,21 @@ class PaperServerTest(PaperServerCase):
         self.assertEqual(await self.query("INSTRUMENT", "missing"), [])
         self.assertEqual((await self.request("DEPTH", "6", "rb2701", ""))[:4],
                          ["ERROR", "6", "DEPTH", "5"])
-        order = await self.request("INSERT", "7", "rb2701", "0001", "0", "0", "3500", "2")
-        self.assertEqual(len(order), 21)
+        order = await self.insert_two_stage("7", "rb2701", "0001", "0", "0", "3500", "2")
         sysid = order[5]
-        self.assertTrue(sysid.isdecimal())
-        self.assertEqual(order[:13], ["ORDER", "7", "rb2701", "SHFE", "0001", sysid,
-                                      "0", "0", "3500", "2", "0", "3", "7"])
-        self.assertEqual(order[16:], ["2", "3", "1", "1", "0"])
+        self.assertEqual(order[2:13], ["rb2701", "SHFE", "0001", sysid,
+                                       "0", "0", "3500", "2", "0", "3", "7"])
+        self.assertEqual(order[16:23], ["2", "3", "1", "1", "0", "1", "3"])
         self.assertEqual(await self.query("ORDERS"), [order[2:]])
         self.assertEqual(len(self.server.exchange.active_orders["rb2701"]), 1)
-        canceled = await self.request("CANCEL", "8", "", sysid)
+        canceled = await self.request("CANCEL", "8", "0", "0", "", "SHFE", sysid)
         self.assertEqual(canceled, ["ORDER", "8", *order[2:11], "5", *order[12:]])
         self.assertEqual(self.server.exchange.active_orders, {})
-        self.assertEqual((await self.request("CANCEL", "9", "0001", sysid))[:3],
+        self.assertEqual((await self.request("CANCEL", "9", "1", session, "0001", "SHFE", sysid))[:3],
                          ["ERROR", "9", "CANCEL"])
 
     async def test_bad_requests_preserve_session_and_order(self):
-        self.assertEqual((await self.request("LOGIN", "11", "9999", "paper"))[:3],
-                         ["ERROR", "11", "LOGIN"])
-        await self.login()
+        session = await self.login()
         self.assertEqual((await self.request("ACCOUNT", "12", "9999", "other"))[:3],
                          ["ERROR", "12", "ACCOUNT"])
         for fields in (
@@ -130,26 +152,77 @@ class PaperServerTest(PaperServerCase):
         ):
             self.assertEqual((await self.request(*fields))[:3], ["ERROR", "13", "INSERT"])
         self.assertEqual((await self.request("ORDERS", "2147483648"))[:3], ["ERROR", "0", "ORDERS"])
-        order = await self.request("INSERT", "14", "rb2701", "1", "0", "0", "3500", "1")
-        self.assertEqual(order[11], "3")
+        order = await self.insert_two_stage("14", "rb2701", "1", "0", "0", "3500", "1")
         duplicate = await self.request("INSERT", "15", "rb2701", "01", "0", "0", "3500", "1")
         self.assertEqual(duplicate[:3], ["ERROR", "15", "INSERT"])
-        wrong_sysid = await self.request("CANCEL", "16", "1", str(int(order[5]) + 1))
-        self.assertEqual(wrong_sysid[:3], ["ERROR", "16", "CANCEL"])
-        self.assertEqual((await self.request("CANCEL", "17", "1", order[5]))[11], "5")
+        # Wrong sysid, missing exchange, wrong exchange, wrong session must all be rejected.
+        self.assertEqual((await self.request("CANCEL", "16", "0", "0", "", "SHFE", str(int(order[5]) + 1)))[:4],
+                         ["ERROR", "16", "CANCEL", "4"])
+        self.assertEqual((await self.request("CANCEL", "16", "0", "0", "", "", order[5]))[:4],
+                         ["ERROR", "16", "CANCEL", "1"])
+        self.assertEqual((await self.request("CANCEL", "16", "0", "0", "", "DCE", order[5]))[:4],
+                         ["ERROR", "16", "CANCEL", "4"])
+        self.assertEqual((await self.request("CANCEL", "16", "1", str(int(session) + 9), "1", "", ""))[:4],
+                         ["ERROR", "16", "CANCEL", "4"])
+        self.assertEqual((await self.request("CANCEL", "16", "2", session, "1", "", ""))[:4],
+                         ["ERROR", "16", "CANCEL", "4"])
+        self.assertEqual((await self.request("CANCEL", "16", "0", "0", "1", "", ""))[:4],
+                         ["ERROR", "16", "CANCEL", "1"])
+        # Valid cancel by FrontID+SessionID+OrderRef succeeds.
+        self.assertEqual((await self.request("CANCEL", "17", "1", session, "1", "", ""))[11], "5")
 
-    async def test_account_sharing_and_broker_isolation(self):
+    async def test_login_before_auth_fails(self):
+        self.assertEqual((await self.request("LOGIN", "11", "9999", "paper"))[:3],
+                         ["ERROR", "11", "LOGIN"])
+
+    async def test_account_sharing_multi_session_refs_and_broker_isolation(self):
         first_session = await self.login()
-        order = await self.request("INSERT", "4", "rb2701", "1", "0", "0", "3500", "1")
+        order1 = await self.insert_two_stage("4", "rb2701", "1", "0", "0", "3500", "1")
         second = await self.connect()
-        self.assertNotEqual(await self.login(second, max_ref="1"), first_session)
+        second_session = await self.login(second, max_ref="1")
+        self.assertNotEqual(second_session, first_session)
+        # Concurrent session can submit OrderRef "1" under its own SessionID without colliding.
+        order2 = await self.insert_two_stage("5", "rb2701", "1", "0", "0", "3500", "1", connection=second)
+        # First session receives stage 1 + stage 2 push for order2.
+        push_sub = await self.receive()
+        push_acc = await self.receive()
+        self.assertEqual((push_sub[0:2], push_sub[5], push_sub[11], push_sub[22]), (["ORDER", ""], "", "a", "0"))
+        self.assertEqual((push_acc[0:2], push_acc[5], push_acc[11], push_acc[22]),
+                         (["ORDER", ""], order2[5], "3", "3"))
         other = await self.connect()
         await self.login(other, broker="8888")
         self.assertEqual(await self.request("ORDERS", "5", connection=other), ["EMPTY", "5", "ORDERS"])
-        self.assertEqual((await self.request("CANCEL", "6", "1", order[5], connection=other))[:3],
+        self.assertEqual((await self.request("CANCEL", "6", "0", "0", "", "SHFE", order1[5], connection=other))[:3],
                          ["ERROR", "6", "CANCEL"])
-        self.assertEqual((await self.request("CANCEL", "7", "1", order[5], connection=second))[11], "5")
+        # Cancel order1 from session 2 by ExchangeID+OrderSysID, and order2 by FrontID+SessionID+OrderRef.
+        self.assertEqual((await self.request("CANCEL", "7", "0", "0", "", "SHFE", order1[5], connection=second))[11],
+                         "5")
         self.assertEqual((await self.receive())[0:2], ["ORDER", ""])
+        self.assertEqual((await self.request("CANCEL", "8", "1", second_session, "1", "", "", connection=second))[11],
+                         "5")
+        self.assertEqual((await self.receive())[0:2], ["ORDER", ""])
+
+    async def test_private_stream_restart_replays_orders_and_trades(self):
+        self.server.exchange.quotes["rb2701"] = parse_quote(
+            "rb2701", self.server.exchange.instruments["rb2701"],
+            {"bid": 3500, "ask": 3501, "last": 3500, "lower": 3300, "upper": 3700,
+             "bid_volume": 2, "ask_volume": 2, "time": "09:30:00"})
+        await self.login()
+        order = await self.insert_two_stage("4", "rb2701", "1", "0", "0", "3501", "1")
+        trade = await self.receive()
+        filled = await self.receive()
+        self.assertEqual(trade[0], "TRADE")
+        self.assertEqual(filled[11], "0")
+        second = await self.connect()
+        await self.login(second, max_ref="1", private_mode="RESTART")
+        replayed_order = await self.receive(second[0])
+        replayed_trade = await self.receive(second[0])
+        self.assertEqual(replayed_order[:2], ["ORDER", ""])
+        self.assertEqual(replayed_order[5], order[5])
+        self.assertEqual(replayed_order[11], "0")
+        self.assertEqual(replayed_trade, trade)
+        settle = await self.request("SETTLE", "3", "9999", "paper", connection=second)
+        self.assertEqual(settle[:4], ["SETTLE", "3", "9999", "paper"])
 
     async def test_malformed_and_oversized_frames(self):
         self.writer.write(b"HE")
@@ -171,9 +244,7 @@ class MatchingTest(PaperServerCase):
     market = Market.load(ROOT / "fixtures" / "demo_market.json")
 
     async def insert(self, ref, direction, offset, price, volume, symbol="rb2701", fill=None):
-        accepted = await self.request("INSERT", ref, symbol, ref, direction, offset, price, volume)
-        self.assertEqual(accepted[0], "ORDER")
-        self.assertEqual(accepted[10:12], ["0", "3"])
+        accepted = await self.insert_two_stage(ref, symbol, ref, direction, offset, price, volume)
         if fill is None:
             return accepted
         trade = await self.receive()
@@ -204,11 +275,12 @@ class MatchingTest(PaperServerCase):
         order = await self.insert("5", "0", "0", "3502", "3", fill=("3501", "2"))
         self.assertEqual((await self.query("DEPTH", "rb2701", ""))[0][8], "0")
         await self.insert("6", "0", "0", "3502", "1")  # Ask liquidity is exhausted.
-        self.assertEqual((await self.request("CANCEL", "7", "", order[5]))[10:12], ["2", "5"])
+        self.assertEqual((await self.request("CANCEL", "7", "0", "0", "", "SHFE", order[5]))[10:12], ["2", "5"])
         await self.insert("8", "1", "3", "3499", "2", fill=("3500", "2"))
         await self.insert("9", "1", "4", "3499", "1", fill=("3500", "1"))
         self.assertEqual(await self.query("POSITIONS", "9999", "paper", "rb2701", "SHFE"),
-                         [["rb2701", "SHFE", "2", "2", "1", "0", "1", "0"]])
+                         [["rb2701", "SHFE", "2", "2", "1", "0", "1", "0",
+                           "35000.00", "35000.00", "3500.00", "0.00"]])
         self.assertEqual([row[9] for row in await self.query("ORDERS")], ["5", "3", "0", "0"])
         self.assertEqual(len(self.server.exchange.active_orders["rb2701"]), 1)
         trades = await self.query("TRADES", "9999", "paper", "rb2701", "SHFE", "", "", "")
@@ -220,7 +292,7 @@ class MatchingTest(PaperServerCase):
     async def test_short_open_and_split_exchange_generic_close(self):
         await self.login()
         await self.insert("5", "1", "0", "3500", "2", fill=("3500", "2"))
-        self.assertEqual((await self.query("POSITIONS", "", "", "rb2701", ""))[1],
+        self.assertEqual((await self.query("POSITIONS", "", "", "rb2701", ""))[1][:8],
                          ["rb2701", "SHFE", "3", "1", "2", "2", "0", "0"])
         rejected = await self.request("INSERT", "6", "rb2701", "6", "0", "1", "3501", "1")
         self.assertEqual(rejected[:4], ["ERROR", "6", "INSERT", "6"])
@@ -234,15 +306,15 @@ class MatchingTest(PaperServerCase):
         close = await self.insert("5", "0", "1", "2901", "3", symbol="m2701", fill=("2901", "2"))
         filters = ("9999", "paper", "m2701", "DCE")
         expected = ["m2701", "DCE", "3", "1", "1", "1", "0"]
-        self.assertEqual(await self.query("POSITIONS", *filters), [[*expected, "1"]])
+        self.assertEqual((await self.query("POSITIONS", *filters))[0][:8], [*expected, "1"])
         rejected = await self.request("INSERT", "6", "m2701", "6", "0", "3", "2901", "1")
         self.assertEqual(rejected[:4], ["ERROR", "6", "INSERT", "6"])
-        self.assertEqual((await self.request("CANCEL", "7", "", close[5]))[10:12], ["2", "5"])
-        self.assertEqual(await self.query("POSITIONS", *filters), [[*expected, "0"]])
+        self.assertEqual((await self.request("CANCEL", "7", "0", "0", "", "DCE", close[5]))[10:12], ["2", "5"])
+        self.assertEqual((await self.query("POSITIONS", *filters))[0][:8], [*expected, "0"])
         second = await self.connect()
         await self.login(second, user="other")
         initial = await self.request("POSITIONS", "8", "9999", "other", *filters[2:], connection=second)
-        self.assertEqual(initial[3:], ["m2701", "DCE", "3", "1", "3", "1", "2", "0"])
+        self.assertEqual(initial[3:11], ["m2701", "DCE", "3", "1", "3", "1", "2", "0"])
         self.assertEqual(await self.request("TRADES", "9", connection=second), ["EMPTY", "9", "TRADES"])
 
 
@@ -270,9 +342,14 @@ class ReplayAccountingTest(PaperServerCase):
                                   *(str(quote[key]) for key in ("bid", "ask", "last", "lower", "upper",
                                                                "bid_volume", "ask_volume", "time")))
 
-    async def order(self, ref, price, volume, *, direction="0", offset="0", extra=(), connection=None):
-        return await self.request("INSERT", str(ref), self.symbol, str(ref), direction, offset,
-                                  str(price), str(volume), *extra, connection=connection)
+    async def order(self, ref, price, volume, *, direction="0", offset="0", extra=(), connection=None,
+                    expect_error=False, expected_status="3"):
+        if expect_error:
+            return await self.request("INSERT", str(ref), self.symbol, str(ref), direction, offset,
+                                      str(price), str(volume), *extra, connection=connection)
+        return await self.insert_two_stage(str(ref), self.symbol, str(ref), direction, offset,
+                                           str(price), str(volume), *extra, connection=connection,
+                                           expected_status=expected_status)
 
     async def fill(self, order, trade_number, price, size, traded, status, connection=None):
         reader = connection[0] if connection else None
@@ -311,7 +388,7 @@ class ReplayAccountingTest(PaperServerCase):
 
     async def test_funds_fees_mark_and_roll(self):
         await self.login()
-        self.assertEqual((await self.order(15, 100, 100))[:4], ["ERROR", "15", "INSERT", "6"])
+        self.assertEqual((await self.order(15, 100, 100, expect_error=True))[:4], ["ERROR", "15", "INSERT", "6"])
         open_order = await self.order(1, 100, 2)
         await self.funds(1000, 796, 0, 200, 0, 0, 0, 4, 1000)
         await self.tick(ask=100, last=102, ask_volume=1)
@@ -333,7 +410,8 @@ class ReplayAccountingTest(PaperServerCase):
         await self.funds(1061, 957, 104, 0, 0, 0, 0, 0, 1061)
         self.assertEqual(await self.query("ORDERS"), [])
         self.assertEqual(await self.query("TRADES"), [])
-        self.assertEqual((await self.query("POSITIONS"))[0][3:], ["2", "1", "0", "1", "0"])
+        self.assertEqual((await self.query("POSITIONS"))[0][3:],
+                         ["2", "1", "0", "1", "0", "1040.00", "1000.00", "104.00", "0.00"])
         self.assertEqual((await self.request("DEPTH", "20", self.symbol, ""))[:4], ["ERROR", "20", "DEPTH", "5"])
         self.assertEqual((await self.request("DAY", "21", self.day))[:4], ["ERROR", "21", "DAY", "1"])
         self.day = self.next_day
@@ -347,7 +425,7 @@ class ReplayAccountingTest(PaperServerCase):
 
     async def test_ioc_fok_any_price_and_last_price(self):
         await self.login()
-        self.assertEqual((await self.order(1, 0, 1, extra=("1", "3", "1")))[:4],
+        self.assertEqual((await self.order(1, 0, 1, extra=("1", "3", "1"), expect_error=True))[:4],
                          ["ERROR", "1", "INSERT", "1"])
         fok = await self.order(2, 101, 3, extra=("2", "1", "3"))
         expired = await self.receive()
@@ -366,19 +444,146 @@ class ReplayAccountingTest(PaperServerCase):
         await self.fill(fok_fill, 2, 101, 3, 3, "0")
         self.assertEqual(self.server.exchange.active_orders, {})
 
+    async def test_ioc_partial_fill_uses_net_funds_after_remainder_release(self):
+        # Reproduce boundary funds: cash=205, fee=0, buy 2 limit IOC @101 with ask=101 (vol=1), last=100.
+        market = Market(day=self.day, starting_cash=Decimal(205))
+        instrument = market.instruments[self.symbol]
+        market.quotes[self.symbol] = parse_quote(self.symbol, instrument, self.quote(ask=101, last=100, ask_volume=1))
+        await self.close_client(self.writer)
+        await self.stop_server()
+        self.server = await start_server(0, market, host=LOOPBACK)
+        self.reader, self.writer = await self.connect()
+        await self.login()
+        ioc = await self.order(1, 101, 2, extra=("2", "1", "1"))
+        await self.fill(ioc, 1, 101, 1, 1, "1")
+        canceled = await self.receive()
+        self.assertEqual(canceled[10:12], ["1", "2"])
+        await self.funds(195, 94, 101, 0, 0, 0, -10, 0, 205)
+        # FOK with insufficient depth still fills zero.
+        await self.tick(ask=101, last=100, ask_volume=1)
+        fok = await self.order(2, 101, 2, extra=("2", "1", "3"), expect_error=True)
+        self.assertEqual(fok[:4], ["ERROR", "2", "INSERT", "6"])
+
+        # Same boundary check with non-zero open_fee=2 and cash=209 -> fills 1 lot, available=96.
+        market2 = Market(day=self.day, starting_cash=Decimal(209))
+        market2.instruments[self.symbol] = replace(instrument, open_fee=Decimal(2))
+        market2.quotes[self.symbol] = parse_quote(self.symbol, instrument, self.quote(ask=101, last=100, ask_volume=1))
+        await self.close_client(self.writer)
+        await self.stop_server()
+        self.server = await start_server(0, market2, host=LOOPBACK)
+        self.reader, self.writer = await self.connect()
+        await self.login()
+        ioc2 = await self.order(1, 101, 2, extra=("2", "1", "1"))
+        await self.fill(ioc2, 1, 101, 1, 1, "1")
+        self.assertEqual((await self.receive())[10:12], ["1", "2"])
+        await self.funds(197, 96, 101, 0, 2, 0, -10, 0, 209)
+
+    async def test_mark_on_roll_false_preserves_cost_basis_across_days(self):
+        market = Market(day=self.day, starting_cash=Decimal(1000), mark_on_roll=False)
+        instrument = market.instruments[self.symbol]
+        market.quotes[self.symbol] = parse_quote(self.symbol, instrument, self.quote(ask=100, last=100, ask_volume=2))
+        await self.close_client(self.writer)
+        await self.stop_server()
+        self.server = await start_server(0, market, host=LOOPBACK)
+        self.reader, self.writer = await self.connect()
+        await self.login()
+        buy = await self.order(1, 100, 1)
+        await self.fill(buy, 1, 100, 1, 1, "0")
+        await self.tick(bid=110, ask=111, last=110, bid_volume=2)
+        await self.funds(1100, 1000, 100, 0, 0, 0, 100, 0, 1000)
+        self.assertEqual(await self.request("DAY", "18", self.next_day), ["DAY", "18", self.next_day])
+        self.assertEqual(await self.receive(), ["DAY", "", self.next_day])
+        # Variation settled at roll must be 0, cost basis remains 100 (PositionCost=1000).
+        settlement = (await self.query("SETTLEMENTS", self.day))[0]
+        self.assertEqual(Decimal(settlement[-1]), Decimal(0))
+        pos = (await self.query("POSITIONS"))[0]
+        self.assertEqual(pos[8:12], ["1000.00", "1000.00", "100.00", "100.00"])
+        self.day = self.next_day
+        await self.tick(bid=115, ask=116, last=115, bid_volume=2)
+        close = await self.order(2, 115, 1, direction="1", offset="4")
+        await self.fill(close, 2, 115, 1, 1, "0")
+        # Realized close profit = (115 - 100) * 10 = 150, total balance = 1150 (counted once).
+        await self.funds(1150, 1150, 0, 0, 0, 150, 0, 0, 1100)
+        self.assertEqual(await self.query("POSITIONS"), [])
+
+    async def test_manual_day_roll_rejects_conflicting_replay_events(self):
+        with TemporaryDirectory(prefix=".paperctp-check-", dir=ROOT) as directory:
+            replay_path = Path(directory) / "ticks.jsonl"
+            replay = [
+                dict(self.quote(ask=100, last=100, ask_volume=1), type="TICK", trading_day=self.day),
+                {"type": "DAY", "trading_day": self.next_day},
+            ]
+            replay_path.write_text("\n".join(map(json.dumps, replay)), encoding="ascii")
+            events = load_replay(replay_path, self.market)
+            await self.close_client(self.writer)
+            await self.stop_server()
+            self.server = await start_server(0, self.market, host=LOOPBACK, replay=events)
+            self.reader, self.writer = await self.connect()
+            await self.login()
+            # Next replay event is TICK on self.day -> manual DAY roll must be rejected.
+            self.assertEqual((await self.request("DAY", "10", self.next_day))[:4], ["ERROR", "10", "DAY", "1"])
+            self.assertEqual(await self.request("STEP", "11"), ["STEP", "11", "1", self.day, "OK"])
+            # Next replay event is DAY self.next_day -> manual DAY to >= next_day must be rejected.
+            self.assertEqual((await self.request("DAY", "12", self.next_day))[:4], ["ERROR", "12", "DAY", "1"])
+            self.assertEqual((await self.request("DAY", "13", "20270106"))[:4], ["ERROR", "13", "DAY", "1"])
+            self.assertEqual(await self.request("STEP", "14"), ["STEP", "14", "2", self.next_day, "OK"])
+            self.assertEqual(await self.receive(), ["DAY", "", self.next_day])
+
+    async def test_initial_position_and_day_first_replay_validation(self):
+        with TemporaryDirectory(prefix=".paperctp-check-", dir=ROOT) as directory:
+            # Missing price without quote must fail on Market.load and Exchange.
+            bad_market_path = Path(directory) / "bad_market.json"
+            bad_market_path.write_text(json.dumps({
+                "positions": [{"symbol": "rb2701", "side": "long", "yesterday": 1}],
+            }), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "explicit price or initial quote"):
+                Market.load(bad_market_path)
+
+            prog_market = Market(day=self.day)
+            prog_market.positions[("rb2701", "2", "2")] = Position(1, basis=None)
+            with self.assertRaisesRegex(ValueError, "explicit price or initial quote"):
+                Exchange(prog_market)
+
+            # Replay starting with DAY requires explicit trading_day in market.
+            replay_path = Path(directory) / "day_first.jsonl"
+            replay_path.write_text(json.dumps({"type": "DAY", "trading_day": "20200102"}) + "\n", encoding="ascii")
+            no_day_market = Market()
+            events = load_replay(replay_path, no_day_market)
+            with self.assertRaisesRegex(ValueError, "explicit trading_day"):
+                Exchange(no_day_market, replay=events)
+            explicit_market = Market(day="20200101")
+            ex = Exchange(explicit_market, replay=events)
+            self.assertTrue(ex.step())
+            self.assertEqual(ex.day, "20200102")
+
+        # Accounts logging in before vs after a tick share the same initial position basis.
+        priced_market = Market(day=self.day, starting_cash=Decimal(10000))
+        priced_market.positions[("rb2701", "2", "2")] = Position(1, basis=Decimal(100), open_basis=Decimal(100))
+        await self.close_client(self.writer)
+        await self.stop_server()
+        self.server = await start_server(0, priced_market, host=LOOPBACK)
+        self.reader, self.writer = await self.connect()
+        await self.login(user="early")
+        await self.tick(bid=109, ask=111, last=110)
+        late = await self.connect()
+        await self.login(late, user="late")
+        early_acct = await self.request("ACCOUNT", "20", "9999", "early")
+        late_acct = await self.request("ACCOUNT", "21", "9999", "late", connection=late)
+        self.assertEqual(early_acct[4:], late_acct[4:])
+
     async def test_conditional_limit_uses_trigger_time_priority_and_reserves_funds(self):
         await self.login()
         conditional = ("2", "3", "1", "6", "105")
-        self.assertEqual((await self.order(12, 100, 1, extra=("2", "3", "1", "6", "105.5")))[:4],
+        self.assertEqual((await self.order(12, 100, 1, extra=("2", "3", "1", "6", "105.5"), expect_error=True))[:4],
                          ["ERROR", "12", "INSERT", "1"])
-        self.assertEqual((await self.order(12, 100, 1, extra=("2", "1", "1", "6", "105")))[:4],
+        self.assertEqual((await self.order(12, 100, 1, extra=("2", "1", "1", "6", "105"), expect_error=True))[:4],
                          ["ERROR", "12", "INSERT", "1"])
-        dormant = await self.order(1, 100, 1, extra=conditional)
+        dormant = await self.order(1, 100, 1, extra=conditional, expected_status="b")
         self.assertEqual(dormant[11], "b")
-        self.assertEqual(dormant[-2:], ["6", "105"])
+        self.assertEqual(dormant[19:21], ["6", "105"])
         await self.funds(1000, 898, 0, 100, 0, 0, 0, 2, 1000)
-        canceled = await self.order(2, 100, 1, extra=conditional)
-        self.assertEqual((await self.request("CANCEL", "21", "", canceled[5]))[11], "5")
+        canceled = await self.order(2, 100, 1, extra=conditional, expected_status="b")
+        self.assertEqual((await self.request("CANCEL", "21", "0", "0", "", "SHFE", canceled[5]))[11], "5")
         queued = await self.order(3, 100, 1)
         await self.tick(ask=100, last=104, ask_volume=1)
         await self.fill(queued, 1, 100, 1, 1, "0")
@@ -417,7 +622,7 @@ class ReplayAccountingTest(PaperServerCase):
             self.assertNotEqual(await self.login(max_ref="2"), session)
             self.assertEqual(len(self.server.exchange.active_orders[self.symbol]), 1)
             self.assertEqual((await self.query("ORDERS"))[1][13], session)
-            self.assertEqual((await self.query("POSITIONS"))[0][-1], "1")
+            self.assertEqual((await self.query("POSITIONS"))[0][7], "1")
             await self.funds(998, 893, 100, 0, 2, 0, 0, 5, 1000)
             self.assertEqual(await self.request("STEP", "51"), ["STEP", "51", "2", self.day, "OK"])
             await self.fill(close, 2, 110, 1, 1, "0")
@@ -458,7 +663,7 @@ class ReplayAccountingTest(PaperServerCase):
                 other.close()
                 await other.wait_closed()
             # Next mutating command on the stale server must fail with code 7 and roll back cleanly.
-            failed = await self.order(1, 100, 1)
+            failed = await self.order(1, 100, 1, expect_error=True)
             self.assertEqual(failed[:4], ["ERROR", "1", "INSERT", "7"])
             self.assertEqual(await self.query("ORDERS"), [])
             self.assertEqual(self.server.exchange.active_orders, {})

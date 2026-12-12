@@ -59,8 +59,10 @@ async def check(libdir, trader):
                       dict(type="TICK", trading_day=next_day, symbol="rb2701", bid=3500, ask=3501,
                            last=3500, lower=3300, upper=3700, bid_volume=4, ask_volume=2, time="09:30:00")))
         replay_path.write_text("\n".join(map(json.dumps, ticks)), encoding="ascii")
-        async with await start_server(0, market, host="127.0.0.1", state_path=work / "paper.sqlite",
-                                      replay=load_replay(replay_path, market)) as server:
+        replay = load_replay(replay_path, market)
+        state_path = work / "paper.sqlite"
+        async with await start_server(0, market, host="127.0.0.1", state_path=state_path,
+                                      replay=replay) as server:
             port = server.sockets[0].getsockname()[1]
             profile.write_text(f'''return {{ trader = {{ paper = {{
     front_addr = "tcp://127.0.0.1:{port}", broker = "9999", user = "paper", pass = "paper",
@@ -79,6 +81,44 @@ async def check(libdir, trader):
             missing = await run_lua(example, "paper", "buy", "cu2701", "--dry-run", env=env, cwd=work)
             if "error: query_depth_market_data: no market data" not in missing or "OrderSysID=" in missing:
                 raise RuntimeError("trade.lua did not report the missing quote")
+
+        # Exercise same-instance auto-reconnect across a server restart on the same port and state DB.
+        server1 = await start_server(0, market, host="127.0.0.1", state_path=state_path, replay=replay)
+        reconnect_port = server1.sockets[0].getsockname()[1]
+        proc = await asyncio.create_subprocess_exec(
+            "luajit", str(PROJECT / "tests" / "check_compat.lua"), str(reconnect_port), "--reconnect",
+            env=env, cwd=work, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        server2 = None
+        try:
+            while True:
+                line = await asyncio.wait_for(proc.stdout.readline(), 10)
+                if not line:
+                    raise RuntimeError("reconnect script exited before READY_FOR_RESTART")
+                text = line.decode(errors="replace")
+                print(text, end="")
+                if "READY_FOR_RESTART" in text:
+                    break
+            server1.close()
+            await server1.wait_closed()
+            server1 = None
+            await asyncio.sleep(0.15)
+            server2 = await start_server(reconnect_port, market, host="127.0.0.1",
+                                         state_path=state_path, replay=replay)
+            rest, _ = await asyncio.wait_for(proc.communicate(), 15)
+            print(rest.decode(errors="replace"), end="")
+            if proc.returncode:
+                raise RuntimeError(f"reconnect check failed with status {proc.returncode}")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.communicate()
+            if server1 is not None:
+                server1.close()
+                await server1.wait_closed()
+            if server2 is not None:
+                server2.close()
+                await server2.wait_closed()
 
 
 def main():

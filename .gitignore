@@ -2,8 +2,11 @@ __pycache__/
 .venv/
 *.egg-info/
 /probe/ctp_trader_probe
+/probe/.probe.flags
+/probe/.probe.flags.tmp
 /probe/.ctp-probe-flow.*/
 /probe/.ctpc-flow-*/
 /.paperctp-check-*/
 /tests/.paperctp-check-*/
 /compat/build/
+.alma-snapshots
