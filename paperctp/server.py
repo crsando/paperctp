@@ -396,12 +396,13 @@ class Session:
 
 
 class PaperServer:
-    """Wrap an asyncio.Server so shutdown closes active clients and the SQLite state DB."""
+    """Wrap an asyncio.Server so shutdown closes active clients, optional WebUI, and SQLite DB."""
 
-    def __init__(self, server, exchange, clients):
+    def __init__(self, server, exchange, clients, web_server=None):
         self._server = server
         self.exchange = exchange
         self._clients = clients
+        self.web = web_server
 
     @property
     def sockets(self):
@@ -422,6 +423,11 @@ class PaperServer:
                     writer.transport.abort()
                 await self._server.wait_closed()
         finally:
+            if self.web is not None:
+                try:
+                    await self.web.close()
+                finally:
+                    self.web = None
             self.exchange.close()
 
     async def serve_forever(self):
@@ -447,7 +453,7 @@ def write_rows(writer, responses, peer="unknown"):
 
 
 async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None,
-                       replay=(), control_token=None):
+                       replay=(), control_token=None, web_port=None, web_host=None):
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
     started_at = time.monotonic()
@@ -501,10 +507,27 @@ async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, sta
     except Exception:
         exchange.close()
         raise
-    return PaperServer(server, exchange, clients)
+    web_server = None
+    if web_port is not None:
+        from .web import start_web_server
+
+        try:
+            web_server = await start_web_server(
+                exchange,
+                server_stats,
+                host=host if web_host is None else web_host,
+                port=web_port,
+            )
+        except Exception:
+            server.close()
+            await server.wait_closed()
+            exchange.close()
+            raise
+    return PaperServer(server, exchange, clients, web_server=web_server)
 
 
-async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, control_token=None):
+async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, control_token=None,
+                web_port=None, web_host=None):
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     stop_reason = []
@@ -524,15 +547,17 @@ async def serve(port, market, state_path=None, replay=(), *, host=DEFAULT_HOST, 
 
     try:
         async with await start_server(port, market, host=host, state_path=state_path,
-                                      replay=replay, control_token=control_token) as server:
+                                      replay=replay, control_token=control_token,
+                                      web_port=web_port, web_host=web_host) as server:
             bound_host, bound_port = server.sockets[0].getsockname()[:2]
             if bound_host not in ("127.0.0.1", "::1", "localhost") and not control_token:
                 logger.warning("control_unauthenticated host=%s hint=set --control-token or PAPERCTP_CONTROL_TOKEN",
                                bound_host)
-            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d control_auth=%s",
+            logger.info("listening host=%s port=%d day=%s state=%s replay_events=%d control_auth=%s web=%s",
                         bound_host, bound_port, server.exchange.day,
                         state_path or "memory", len(server.exchange.replay),
-                        "token" if control_token else "open")
+                        "token" if control_token else "open",
+                        server.web.url if server.web is not None else "disabled")
             await stop_event.wait()
             logger.info("shutdown signal=%s", stop_reason[0] if stop_reason else "stop")
         logger.info("stopped")
@@ -545,6 +570,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--web-host", help="Bind address for read-only WebUI (default: same as --host)")
+    parser.add_argument("--web-port", type=int, help="Enable read-only WebUI HTTP server on this port (e.g. 18615)")
     parser.add_argument("--market", help="JSON contract, quote and starting-position fixture")
     parser.add_argument("--state", help="SQLite state file for one paper server")
     parser.add_argument("--replay", help="JSONL tick/day events advanced with STEP")
@@ -557,6 +584,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    if args.web_port is not None and not 0 <= args.web_port <= 65535:
+        parser.error("--web-port must be between 0 and 65535")
     control_token = args.control_token if args.control_token is not None else os.environ.get("PAPERCTP_CONTROL_TOKEN")
     if control_token == "":
         control_token = None
@@ -570,7 +599,8 @@ def main():
         print(f"error: could not load paper simulator configuration: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     try:
-        asyncio.run(serve(args.port, market, args.state, replay, host=args.host, control_token=control_token))
+        asyncio.run(serve(args.port, market, args.state, replay, host=args.host,
+                          control_token=control_token, web_port=args.web_port, web_host=args.web_host))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as error:

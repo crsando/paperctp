@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Loopback CTP-compatible paper trading simulator for ctp.luajit"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = []
+dependencies = [
+    "aiohttp>=3.9",
+]
 
 [project.scripts]
 paperctp = "paperctp.server:main"

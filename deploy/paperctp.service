@@ -13,6 +13,7 @@ ExecStartPre=/usr/bin/env mkdir -p %h/.local/share/paperctp
 ExecStart=%h/src/paperctp/.venv/bin/paperctp \
     --host 0.0.0.0 \
     --port 18614 \
+    --web-port 18615 \
     --market %h/src/paperctp/fixtures/demo_market.json \
     --state %h/.local/share/paperctp/paper.sqlite
 Restart=on-failure

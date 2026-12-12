@@ -7,7 +7,7 @@
 ## 目录结构
 
 ```text
-paperctp/          模拟交易所核心（market.py、exchange.py、server.py、ctl.py、log.py）
+paperctp/          模拟交易所核心（market.py、exchange.py、server.py、ctl.py、log.py、web.py、static/）
 compat/            ABI 兼容的 C++ Trader 动态库与纯虚桩生成器（gen_autostub.py）
 deploy/            systemd 用户服务模板（paperctp.service）
 fixtures/          示例行情与初始持仓配置（demo_market.json）
@@ -60,14 +60,14 @@ return {
 
 ## 快速启动（uv）
 
-项目由 `uv` 管理 Python 运行环境（零第三方运行时依赖），服务端默认仅监听本机回环 `127.0.0.1:18614`（局域网暴露时显式传入 `--host 0.0.0.0` 并建议同时配置 `--control-token` / `PAPERCTP_CONTROL_TOKEN`）：
+项目由 `uv` 管理 Python 运行环境（仅依赖轻量异步库 `aiohttp` 提供可选只读 WebUI），服务端默认仅监听本机回环 `127.0.0.1:18614`（局域网暴露时显式传入 `--host 0.0.0.0` 并建议同时配置 `--control-token` / `PAPERCTP_CONTROL_TOKEN`）：
 
 ```sh
 uv sync
-uv run paperctp --market fixtures/demo_market.json
+uv run paperctp --market fixtures/demo_market.json --web-port 18615
 ```
 
-也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
+开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面（展示多账户资金概览、风险度、今昨仓持仓明细，以及盘口、当日委托、当日成交与历史日结 Tab；支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)。
 
 ### 已接通的 CTP 交易接口
 
@@ -152,7 +152,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now paperctp.service
 ```
 
-服务单元默认监听 `0.0.0.0:18614`，使用 `fixtures/demo_market.json`，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
+服务单元默认监听 `0.0.0.0:18614`（交易协议）和 `0.0.0.0:18615`（只读 WebUI，局域网访问 `http://192.168.5.10:18615/`），使用 `fixtures/demo_market.json`，状态保存在 `~/.local/share/paperctp/paper.sqlite`。
 
 ### 日常更新与运维
 

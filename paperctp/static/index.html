@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>paperctp · 模拟盘监控</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand">paperctp</span>
+        <span class="badge badge-readonly">只读监控</span>
+        <div class="meta-strip" id="server-meta">
+          <span class="meta-item"><span class="status-dot" id="status-dot"></span><span id="status-text">连接中</span></span>
+          <span class="meta-item">交易日 <strong id="meta-day" class="num">-</strong></span>
+          <span class="meta-item">运行时长 <strong id="meta-uptime" class="num">-</strong></span>
+          <span class="meta-item">TCP 连接 <strong id="meta-clients" class="num">-</strong></span>
+          <span class="meta-item">快照 <strong id="meta-rev" class="num">-</strong></span>
+          <span class="meta-item hidden" id="meta-replay-wrap">回放 <strong id="meta-replay" class="num">-</strong></span>
+        </div>
+      </div>
+      <div class="controls">
+        <label class="refresh-control">
+          <span>刷新</span>
+          <select id="refresh-interval" aria-label="自动刷新间隔">
+            <option value="1000">1 秒</option>
+            <option value="2000" selected>2 秒</option>
+            <option value="5000">5 秒</option>
+            <option value="0">手动</option>
+          </select>
+        </label>
+        <button type="button" id="refresh-btn" class="btn">刷新</button>
+        <span class="updated-at num" id="updated-at">--:--:--</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <section class="account-bar" id="account-bar" aria-label="账户选择">
+      <span class="bar-label">账户</span>
+      <div class="account-pills" id="account-pills"></div>
+    </section>
+
+    <div id="empty-accounts" class="card empty-state hidden">
+      <p class="empty-title">暂无已登录账户</p>
+      <p class="empty-desc">客户端完成 CTP 登录（<code>AUTH</code> → <code>LOGIN</code>）后，账户资金与持仓将自动出现在此处。下方仍可查看当前已配置的盘口行情。</p>
+    </div>
+
+    <section id="overview-section" class="card hidden">
+      <div class="section-head">
+        <h2>全部账户汇总</h2>
+        <span class="section-hint">点击任意账户查看详细持仓与当日记录</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>经纪商 / 账号</th>
+              <th class="num">动态权益</th>
+              <th class="num">可用资金</th>
+              <th class="num">风险度</th>
+              <th class="num">当日净盈亏</th>
+              <th class="num">持仓浮盈</th>
+              <th class="num">平仓盈亏</th>
+              <th class="num">手续费</th>
+              <th class="num">持仓 / 活动委托</th>
+            </tr>
+          </thead>
+          <tbody id="overview-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div id="account-detail" class="hidden">
+      <section class="card funds-section">
+        <div class="section-head">
+          <h2>账户资金 <span id="detail-account-label" class="account-tag"></span></h2>
+          <span class="section-hint" id="mark-mode-hint"></span>
+        </div>
+        <div class="kpi-grid" id="kpi-grid"></div>
+        <div class="secondary-strip" id="secondary-strip"></div>
+      </section>
+
+      <section class="card positions-section">
+        <div class="section-head">
+          <h2>当前持仓 <span id="positions-count" class="count-pill num">0</span></h2>
+          <span class="section-hint">SHFE / INE 拆分今昨仓展示；其余交易所合并展示 · 红盈绿亏</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>合约</th>
+                <th>交易所</th>
+                <th>方向</th>
+                <th>仓位</th>
+                <th class="num">总仓</th>
+                <th class="num">今仓</th>
+                <th class="num">昨仓</th>
+                <th class="num">冻结</th>
+                <th class="num">持仓均价</th>
+                <th class="num">开仓均价</th>
+                <th class="num">最新价</th>
+                <th class="num">持仓浮盈</th>
+                <th class="num">占用保证金</th>
+                <th class="num">持仓成本</th>
+              </tr>
+            </thead>
+            <tbody id="positions-tbody"></tbody>
+            <tfoot id="positions-tfoot"></tfoot>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="card activity-section">
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="quotes" role="tab">当前盘口 <span class="tab-count num" id="tab-count-quotes">0</span></button>
+        <button type="button" class="tab" data-tab="orders" role="tab">当日委托 <span class="tab-count num" id="tab-count-orders">0</span></button>
+        <button type="button" class="tab" data-tab="trades" role="tab">当日成交 <span class="tab-count num" id="tab-count-trades">0</span></button>
+        <button type="button" class="tab" data-tab="settlements" role="tab">历史日结 <span class="tab-count num" id="tab-count-settlements">0</span></button>
+      </div>
+
+      <div class="tab-panel" id="panel-quotes">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>合约</th>
+                <th>交易所</th>
+                <th class="num">最新价</th>
+                <th class="num">买一价 / 量</th>
+                <th class="num">卖一价 / 量</th>
+                <th class="num">跌停 / 涨停</th>
+                <th class="num">乘数 / 最小变动</th>
+                <th class="num">快照时间</th>
+              </tr>
+            </thead>
+            <tbody id="quotes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-orders">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="num">时间</th>
+                <th>合约</th>
+                <th>方向 / 开平</th>
+                <th>类型</th>
+                <th class="num">报单价</th>
+                <th class="num">成交 / 委托</th>
+                <th>状态</th>
+                <th class="num">SysID / Ref / 会话</th>
+              </tr>
+            </thead>
+            <tbody id="orders-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-trades">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="num">成交时间</th>
+                <th class="num">TradeID</th>
+                <th>合约</th>
+                <th>交易所</th>
+                <th>方向 / 开平</th>
+                <th class="num">成交价</th>
+                <th class="num">手数</th>
+                <th class="num">OrderSysID / Ref</th>
+              </tr>
+            </thead>
+            <tbody id="trades-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-settlements">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="num">交易日</th>
+                <th class="num">上日权益</th>
+                <th class="num">结算权益</th>
+                <th class="num">可用资金</th>
+                <th class="num">占用保证金</th>
+                <th class="num">平仓盈亏</th>
+                <th class="num">持仓盈亏</th>
+                <th class="num">手续费</th>
+                <th class="num">盯市结转</th>
+              </tr>
+            </thead>
+            <tbody id="settlements-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
