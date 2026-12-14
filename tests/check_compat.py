@@ -79,7 +79,9 @@ async def check(libdir, trader):
                     or "close_yesterday: filled  OrderSysID=" not in fill):
                 raise RuntimeError("trade.lua did not fill the paper close-yesterday order")
             missing = await run_lua(example, "paper", "buy", "cu2701", "--dry-run", env=env, cwd=work)
-            if "error: query_depth_market_data: no market data" not in missing or "OrderSysID=" in missing:
+            if ("error: query_depth_market_data:" not in missing
+                    or "no market data" not in missing.lower()
+                    or "OrderSysID=" in missing):
                 raise RuntimeError("trade.lua did not report the missing quote")
 
         # Exercise same-instance auto-reconnect across a server restart on the same port and state DB.

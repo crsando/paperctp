@@ -19,11 +19,15 @@
     selectedAccount: loadStoredAccount(),
     activeTab: "orders",
     quotesFilter: "",
+    quotesData: null,
+    quotesTimer: null,
     chartMetric: "balance",
     chartScope: "all",
     activity: null,
     activityKey: null,
     activitySig: null,
+    historySig: null,
+    lastHistoryFetch: 0,
     chartMeta: null,
     timerId: null,
     intervalMs: 2000,
@@ -589,39 +593,39 @@
     return `${esc(price)} <span class="sub-dim">× ${volume}</span>`;
   }
 
-  function renderQuotes(quotes) {
-    $("tab-count-quotes").textContent = String(quotes.length);
+  function renderQuotes(data) {
     const tbody = $("quotes-tbody");
     const meta = $("quotes-filter-meta");
-    if (!quotes.length) {
+    if (!data) {
+      meta.textContent = "";
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">加载盘口中...</td></tr>`;
+      return;
+    }
+
+    const total = Number(data.total) || 0;
+    const matched = Number(data.matched) || 0;
+    const displayed = Array.isArray(data.quotes) ? data.quotes : [];
+    $("tab-count-quotes").textContent = String(total);
+
+    if (!total) {
       meta.textContent = "";
       tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">当前暂无活跃盘口快照</td></tr>`;
       return;
     }
 
-    const query = state.quotesFilter.trim().toLowerCase();
-    const filtered = query
-      ? quotes.filter((q) =>
-          q.symbol.toLowerCase().includes(query) ||
-          q.exchange.toLowerCase().includes(query) ||
-          (q.product && q.product.toLowerCase().includes(query))
-        )
-      : quotes;
-
-    const MAX_ROWS = 200;
-    const displayed = filtered.slice(0, MAX_ROWS);
-    if (!filtered.length) {
-      meta.textContent = `匹配 0 / ${quotes.length} 个合约`;
-      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">没有匹配 “${esc(state.quotesFilter.trim())}” 的合约</td></tr>`;
+    const query = state.quotesFilter.trim();
+    if (!displayed.length) {
+      meta.textContent = `匹配 0 / ${total} 个合约`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">没有匹配 “${esc(query)}” 的合约</td></tr>`;
       return;
     }
 
-    if (filtered.length > MAX_ROWS) {
-      meta.textContent = `显示前 ${MAX_ROWS} / ${filtered.length} 个合约（输入合约或交易所快速筛选）`;
+    if (matched > displayed.length) {
+      meta.textContent = `显示前 ${displayed.length} / ${matched} 个合约（输入合约或交易所快速筛选）`;
     } else if (query) {
-      meta.textContent = `匹配 ${filtered.length} / ${quotes.length} 个合约`;
+      meta.textContent = `匹配 ${matched} / ${total} 个合约`;
     } else {
-      meta.textContent = `共 ${quotes.length} 个合约`;
+      meta.textContent = `共 ${total} 个合约`;
     }
 
     tbody.innerHTML = displayed
@@ -765,7 +769,10 @@
     renderServerMeta(snap.server);
     ensureSelection(snap.accounts);
     renderAccountSelector(snap.accounts);
-    renderQuotes(snap.quotes);
+    $("tab-count-quotes").textContent = String(snap.server.quotes ?? 0);
+    if (state.activeTab === "quotes" && state.quotesData) {
+      renderQuotes(state.quotesData);
+    }
 
     const emptyBox = $("empty-accounts");
     const detailSection = $("account-detail");
@@ -787,13 +794,47 @@
 
   function activitySignature(acct, server) {
     const c = acct.counts;
-    return `${server.revision}:${server.trading_day}:${c.orders}:${c.trades}:${c.active_orders}:${c.settlements}:${acct.funds.balance}:${acct.funds.available}`;
+    return `${server.trading_day}:${c.orders}:${c.trades}:${c.active_orders}:${c.settlements}`;
+  }
+
+  function historySignature(acct, server) {
+    return `${server.trading_day}:${acct.funds.balance}:${acct.funds.available}`;
+  }
+
+  async function fetchQuotes() {
+    const q = state.quotesFilter.trim();
+    const params = new URLSearchParams({ limit: "200" });
+    if (q) params.set("q", q);
+    const resp = await fetch(`/api/quotes?${params.toString()}`, { cache: "no-store" });
+    if (!resp.ok) {
+      throw new Error(`Quotes HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    if (state.quotesFilter.trim() === q) {
+      state.quotesData = data;
+      renderQuotes(data);
+    }
   }
 
   async function fetchActivity(acct, server) {
     const key = accountKey(acct);
     const sig = activitySignature(acct, server);
+    const hSig = historySignature(acct, server);
     if (state.activityKey === key && state.activitySig === sig && state.activity) {
+      const now = Date.now();
+      if (state.historySig !== hSig && now - state.lastHistoryFetch >= 5000) {
+        const histUrl = `/api/accounts/${encodeURIComponent(acct.broker)}/${encodeURIComponent(acct.user)}/history?limit=500`;
+        const resp = await fetch(histUrl, { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (state.selectedAccount === key && state.activity) {
+            state.activity.history = data.points || [];
+            state.historySig = hSig;
+            state.lastHistoryFetch = now;
+            renderEquityChart(state.activity.history, state.snapshot.server);
+          }
+        }
+      }
       return;
     }
     const url = `/api/accounts/${encodeURIComponent(acct.broker)}/${encodeURIComponent(acct.user)}/activity`;
@@ -811,6 +852,8 @@
       state.activity = data;
       state.activityKey = key;
       state.activitySig = sig;
+      state.historySig = hSig;
+      state.lastHistoryFetch = Date.now();
       renderActivity(data, currentAccount(), state.snapshot.server);
     }
   }
@@ -819,7 +862,7 @@
     if (state.inflight) return;
     state.inflight = true;
     try {
-      const resp = await fetch("/api/snapshot", { cache: "no-store" });
+      const resp = await fetch("/api/snapshot?quotes=0", { cache: "no-store" });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
@@ -829,6 +872,9 @@
       const acct = currentAccount();
       if (acct) {
         await fetchActivity(acct, state.snapshot.server);
+      }
+      if (state.activeTab === "quotes") {
+        await fetchQuotes();
       }
     } catch (err) {
       setError(`获取模拟盘数据失败：${err.message || err}`);
@@ -855,6 +901,12 @@
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("hidden", panel.id !== `panel-${tabName}`);
     });
+    if (tabName === "quotes") {
+      if (!state.quotesData) {
+        renderQuotes(null);
+      }
+      fetchQuotes().catch((err) => setError(`获取盘口快照失败：${err.message || err}`));
+    }
   }
 
   $("account-select").addEventListener("change", (event) => {
@@ -862,6 +914,8 @@
     state.selectedAccount = next;
     saveStoredAccount(next);
     state.activitySig = null;
+    state.historySig = null;
+    state.lastHistoryFetch = 0;
     renderAll();
     const acct = currentAccount();
     if (acct && state.snapshot) {
@@ -904,6 +958,8 @@
 
   $("refresh-btn").addEventListener("click", () => {
     state.activitySig = null;
+    state.historySig = null;
+    state.lastHistoryFetch = 0;
     refresh();
   });
 
@@ -914,9 +970,13 @@
 
   $("quotes-filter").addEventListener("input", (event) => {
     state.quotesFilter = event.target.value || "";
-    if (state.snapshot) {
-      renderQuotes(state.snapshot.quotes);
+    if (state.quotesTimer !== null) {
+      clearTimeout(state.quotesTimer);
     }
+    state.quotesTimer = setTimeout(() => {
+      state.quotesTimer = null;
+      fetchQuotes().catch((err) => setError(`获取盘口快照失败：${err.message || err}`));
+    }, 150);
   });
 
   refresh();

@@ -471,6 +471,8 @@ def write_rows(writer, responses, peer="unknown"):
 async def start_server(port=DEFAULT_PORT, market=None, *, host=DEFAULT_HOST, state_path=None,
                        replay=(), control_token=None, web_port=None, web_host=None,
                        questdb_url=None, questdb_interval=1.0, questdb_instrument_interval=300.0):
+    if questdb_url and replay:
+        raise ValueError("questdb_url and replay cannot be used together")
     exchange = Exchange(Market() if market is None else market, state_path, replay)
     clients = {}
     started_at = time.monotonic()
@@ -652,6 +654,8 @@ def main():
         questdb_url = None
     if questdb_url is not None and not questdb_url.startswith(("http://", "https://")):
         parser.error("--questdb must start with http:// or https://")
+    if questdb_url and args.replay:
+        parser.error("--questdb and --replay cannot be used together")
     control_token = args.control_token if args.control_token is not None else os.environ.get("PAPERCTP_CONTROL_TOKEN")
     if control_token == "":
         control_token = None

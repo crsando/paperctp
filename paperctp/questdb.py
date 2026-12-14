@@ -82,6 +82,8 @@ def _parse_instrument_row(row) -> tuple[str, Instrument] | None:
     if len(row) < 8:
         return None
     symbol, exchange_id, product_id, mult_raw, tick_raw, long_mr, short_mr, is_trading = row[:8]
+    if is_trading is False or is_trading == 0:
+        return None
     if (not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol)
             or not isinstance(exchange_id, str) or not EXCHANGE_RE.fullmatch(exchange_id)
             or not isinstance(product_id, str) or not SYMBOL.fullmatch(product_id)):
@@ -235,7 +237,7 @@ class QuestDBSync:
                     self._last_insert_at = ins_val
 
         if ticks:
-            events = self.exchange.apply_market_batch(ticks, auto_roll=True, seed=True)
+            events = self.exchange.apply_market_batch(ticks, auto_roll=True, seed=True, force_persist=True)
             if events and self.on_events:
                 self.on_events(events)
         self._initialized = True

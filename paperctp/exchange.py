@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -13,6 +13,7 @@ import time
 from .market import Instrument, MAX_INT, SPLIT_EXCHANGES, Position, parse_quote, trading_day
 
 ZERO = Decimal(0)
+BJ_TZ = timezone(timedelta(hours=8))
 HISTORY_LIMIT_MEMORY = 2000
 QUEUED = ("1", "3")
 LIVE = (*QUEUED, "b")
@@ -31,7 +32,7 @@ def require(condition, code, message):
 
 
 def clock_time():
-    return datetime.now(timezone.utc).strftime("%H:%M:%S")
+    return datetime.now(BJ_TZ).strftime("%H:%M:%S")
 
 
 def load_replay(path, market):
@@ -224,8 +225,10 @@ class Exchange:
         if market.day is None and replay and replay[0][0] == "DAY":
             raise ValueError("Replay starting with DAY requires an explicit trading_day")
         first_tick_day = replay[0][1] if replay and replay[0][0] == "TICK" else None
-        self.day = market.day or first_tick_day or datetime.now(timezone.utc).strftime("%Y%m%d")
+        self._explicit_day = market.day is not None or first_tick_day is not None
+        self.day = market.day or first_tick_day or datetime.now(BJ_TZ).strftime("%Y%m%d")
         self.initial_day = self.day
+        self._restored = False
         self.next_session = self.next_system = self.next_trade = self.next_priority = 1
         self.replay = replay
         self.cursor = 0
@@ -283,6 +286,10 @@ class Exchange:
             "CREATE INDEX IF NOT EXISTS idx_account_history_acct "
             "ON account_history (broker, user_id, id)"
         )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_account_history_acct_day "
+            "ON account_history (broker, user_id, trading_day, id)"
+        )
 
     def _load_last_history_points(self, db):
         for identity, account in self.accounts.items():
@@ -319,6 +326,7 @@ class Exchange:
             if saved is not None:
                 self.revision, payload = saved
                 self.restore(payload)
+                self._restored = True
                 self._load_last_history_points(db)
                 for identity, account in self.accounts.items():
                     if not account.equity_history:
@@ -376,16 +384,19 @@ class Exchange:
             self.record_equity(identity, "init", force=True)
         return self.accounts[identity]
 
-    def record_equity(self, identity, event, *, force=False):
+    def record_equity(self, identity, event, *, force=False, min_interval=0):
         account = self.accounts[identity]
         balance, available, margin, _, commission, close_profit, position_profit, _, _ = account.funds(self)
         bal_str = format(balance, ".2f")
+        now_ts = int(time.time())
         if not force and account.equity_history:
             last = account.equity_history[-1]
             if last[1] == self.day and last[3] == bal_str:
                 return
+            if min_interval > 0 and last[1] == self.day and (now_ts - last[0]) < min_interval:
+                return
         row = (
-            int(time.time()),
+            now_ts,
             self.day,
             event,
             bal_str,
@@ -395,33 +406,55 @@ class Exchange:
             format(position_profit, ".2f"),
             format(commission, ".2f"),
         )
-        account.equity_history.append(row)
-        if self._db is None and len(account.equity_history) > HISTORY_LIMIT_MEMORY:
-            del account.equity_history[:-HISTORY_LIMIT_MEMORY]
+        if self._db is not None:
+            account.equity_history = [row]
+        else:
+            account.equity_history.append(row)
+            if len(account.equity_history) > HISTORY_LIMIT_MEMORY:
+                del account.equity_history[:-HISTORY_LIMIT_MEMORY]
         self._pending_history.append((identity[0], identity[1], *row))
 
     def get_equity_history(self, identity, *, limit=500, day=None):
         if identity not in self.accounts:
             return None
         if self._db is not None:
+            where = "broker=? AND user_id=?"
+            params = list(identity)
             if day:
-                rows = self._db.execute(
+                where += " AND trading_day=?"
+                params.append(day)
+            total = self._db.execute(
+                f"SELECT COUNT(*) FROM account_history WHERE {where}",
+                params,
+            ).fetchone()[0]
+            if not total:
+                return []
+            if not limit or limit < 2 or total <= limit:
+                return self._db.execute(
                     "SELECT ts, trading_day, event, balance, available, margin, "
                     "close_profit, position_profit, commission "
-                    "FROM account_history WHERE broker=? AND user_id=? AND trading_day=? ORDER BY id ASC",
-                    (*identity, day),
+                    f"FROM account_history WHERE {where} ORDER BY id ASC",
+                    params,
                 ).fetchall()
-            else:
-                rows = self._db.execute(
-                    "SELECT ts, trading_day, event, balance, available, margin, "
-                    "close_profit, position_profit, commission "
-                    "FROM account_history WHERE broker=? AND user_id=? ORDER BY id ASC",
-                    identity,
-                ).fetchall()
-        else:
-            rows = list(self.accounts[identity].equity_history)
-            if day:
-                rows = [row for row in rows if row[1] == day]
+            max_idx = total - 1
+            buckets = limit - 1
+            return self._db.execute(
+                "WITH numbered AS ("
+                "SELECT id, ts, trading_day, event, balance, available, margin, "
+                "close_profit, position_profit, commission, "
+                "ROW_NUMBER() OVER (ORDER BY id ASC) - 1 AS rn "
+                f"FROM account_history WHERE {where}"
+                ") "
+                "SELECT ts, trading_day, event, balance, available, margin, "
+                "close_profit, position_profit, commission "
+                "FROM numbered "
+                "WHERE rn = 0 OR rn = ? OR ((rn * ?) / ?) > (((rn - 1) * ?) / ?) "
+                "ORDER BY id ASC",
+                (*params, max_idx, buckets, max_idx, buckets, max_idx),
+            ).fetchall()
+        rows = list(self.accounts[identity].equity_history)
+        if day:
+            rows = [row for row in rows if row[1] == day]
         if limit and limit >= 2 and len(rows) > limit:
             step = (len(rows) - 1) / (limit - 1)
             indices = [round(i * step) for i in range(limit - 1)] + [len(rows) - 1]
@@ -541,16 +574,24 @@ class Exchange:
             if any(name == symbol and pos.volume for (name, _, _), pos in account.positions.items()):
                 self.record_equity(identity, "tick", force=False)
 
-    def apply_market_batch(self, ticks, *, auto_roll=False, seed=False, persist_interval=30.0):
+    def apply_market_batch(self, ticks, *, auto_roll=False, seed=False, persist_interval=30.0,
+                           history_interval=15.0, force_persist=False):
         """Apply a batch of (day, symbol, quote) ticks from an external feed with throttled persistence."""
         self.events.clear()
         self._pending_history.clear()
+        had_dirty = self._quotes_dirty and self._last_snapshot is not None
+        saved_quotes = dict(self.quotes) if had_dirty else None
+        saved_marks = dict(self.marks) if had_dirty else None
         try:
             if auto_roll and ticks:
                 max_day = max((day for day, _, _ in ticks if day), default="")
                 if max_day > self.day and self.cursor == len(self.replay):
-                    self.roll(max_day)
-                    self.notify(None, "DAY", (self.day,))
+                    if seed and not self._restored and not self._explicit_day and not self.accounts:
+                        self.day = max_day
+                        self.initial_day = max_day
+                    else:
+                        self.roll(max_day)
+                        self.notify(None, "DAY", (self.day,))
 
             touched_symbols = set()
             for day, symbol, quote in ticks:
@@ -574,11 +615,11 @@ class Exchange:
             if touched_symbols and self.accounts:
                 for identity, account in self.accounts.items():
                     if any(name in touched_symbols and pos.volume for (name, _, _), pos in account.positions.items()):
-                        self.record_equity(identity, "tick", force=False)
+                        self.record_equity(identity, "tick", force=False, min_interval=history_interval)
 
             events = tuple(self.events)
             now = time.monotonic()
-            should_persist = bool(events or self._pending_history) or (
+            should_persist = force_persist or bool(events or self._pending_history) or (
                 bool(touched_symbols) and (now - self._last_quote_persist) >= persist_interval
             )
             if should_persist and self._db is not None:
@@ -594,6 +635,10 @@ class Exchange:
             self._pending_history.clear()
             if self._last_snapshot is not None:
                 self.restore(self._last_snapshot)
+                if had_dirty:
+                    self.quotes = saved_quotes
+                    self.marks = saved_marks
+                    self._quotes_dirty = True
                 if self._db is not None:
                     self._load_last_history_points(self._db)
             raise
@@ -647,6 +692,9 @@ class Exchange:
     def transaction(self, mutating):
         self.events.clear()
         self._pending_history.clear()
+        had_dirty = mutating and self._quotes_dirty and self._last_snapshot is not None
+        saved_quotes = dict(self.quotes) if had_dirty else None
+        saved_marks = dict(self.marks) if had_dirty else None
         try:
             yield
             if mutating and self._db is not None:
@@ -658,6 +706,10 @@ class Exchange:
             self._pending_history.clear()
             if mutating and self._last_snapshot is not None:
                 self.restore(self._last_snapshot)
+                if had_dirty:
+                    self.quotes = saved_quotes
+                    self.marks = saved_marks
+                    self._quotes_dirty = True
                 if self._db is not None:
                     self._load_last_history_points(self._db)
             raise

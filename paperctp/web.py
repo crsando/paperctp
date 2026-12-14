@@ -151,31 +151,62 @@ def _serialize_positions(exchange, account) -> list[dict]:
     return rows
 
 
-def build_snapshot(exchange, server_stats) -> dict:
+def _serialize_quote(symbol: str, inst, quote) -> dict:
+    return {
+        "symbol": symbol,
+        "exchange": inst.exchange,
+        "product": inst.product,
+        "tick": _fmt_price(inst.tick),
+        "multiplier": inst.multiplier,
+        "bid": _fmt_price(quote.bid),
+        "ask": _fmt_price(quote.ask),
+        "last": _fmt_price(quote.last),
+        "lower": _fmt_price(quote.lower),
+        "upper": _fmt_price(quote.upper),
+        "bid_volume": quote.bid_volume,
+        "ask_volume": quote.ask_volume,
+        "time": quote.time,
+    }
+
+
+def build_quotes(exchange, *, query: str | None = None, limit: int = 200) -> dict:
+    """Build a filtered, bounded read-only quote list for the WebUI quotes tab."""
+    needle = (query or "").strip().lower()
+    total = len(exchange.quotes)
+    matched = 0
+    quotes = []
+    for symbol, quote in sorted(exchange.quotes.items()):
+        inst = exchange.instruments[symbol]
+        if needle and (
+            needle not in symbol.lower()
+            and needle not in inst.exchange.lower()
+            and needle not in inst.product.lower()
+        ):
+            continue
+        matched += 1
+        if len(quotes) < limit:
+            quotes.append(_serialize_quote(symbol, inst, quote))
+    return {
+        "trading_day": exchange.day,
+        "total": total,
+        "matched": matched,
+        "quotes": quotes,
+    }
+
+
+def build_snapshot(exchange, server_stats, *, include_quotes: bool = True) -> dict:
     """Build a complete, read-only JSON-serializable snapshot of simulator state."""
     uptime_sec, client_count = server_stats()
     active_orders = sum(len(bucket) for bucket in exchange.active_orders.values())
     total_orders = sum(len(account.orders) for account in exchange.accounts.values())
     total_trades = sum(len(account.trades) for account in exchange.accounts.values())
 
-    quotes = []
-    for symbol, quote in sorted(exchange.quotes.items()):
-        inst = exchange.instruments[symbol]
-        quotes.append({
-            "symbol": symbol,
-            "exchange": inst.exchange,
-            "product": inst.product,
-            "tick": _fmt_price(inst.tick),
-            "multiplier": inst.multiplier,
-            "bid": _fmt_price(quote.bid),
-            "ask": _fmt_price(quote.ask),
-            "last": _fmt_price(quote.last),
-            "lower": _fmt_price(quote.lower),
-            "upper": _fmt_price(quote.upper),
-            "bid_volume": quote.bid_volume,
-            "ask_volume": quote.ask_volume,
-            "time": quote.time,
-        })
+    quotes = None
+    if include_quotes:
+        quotes = [
+            _serialize_quote(symbol, exchange.instruments[symbol], quote)
+            for symbol, quote in sorted(exchange.quotes.items())
+        ]
 
     accounts = []
     for (broker, user), account in sorted(exchange.accounts.items()):
@@ -220,7 +251,7 @@ def build_snapshot(exchange, server_stats) -> dict:
             },
         })
 
-    return {
+    payload = {
         "server": {
             "trading_day": exchange.day,
             "uptime_sec": uptime_sec,
@@ -235,9 +266,11 @@ def build_snapshot(exchange, server_stats) -> dict:
             "revision": exchange.revision,
             "mark_on_roll": exchange.market.mark_on_roll,
         },
-        "quotes": quotes,
         "accounts": accounts,
     }
+    if include_quotes:
+        payload["quotes"] = quotes
+    return payload
 
 
 def _serialize_history_rows(rows) -> list[dict]:
@@ -370,9 +403,25 @@ def create_web_app(exchange, server_stats) -> web.Application:
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
-    async def snapshot(_request: web.Request) -> web.Response:
+    async def snapshot(request: web.Request) -> web.Response:
+        raw_quotes = request.query.get("quotes", "1").strip().lower()
+        include_quotes = raw_quotes not in ("0", "false", "no")
         return web.json_response(
-            build_snapshot(exchange, server_stats),
+            build_snapshot(exchange, server_stats, include_quotes=include_quotes),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def quotes_endpoint(request: web.Request) -> web.Response:
+        query = request.query.get("q") or None
+        raw_limit = request.query.get("limit")
+        limit = 200
+        if raw_limit:
+            try:
+                limit = max(1, min(int(raw_limit), 2000))
+            except ValueError:
+                return web.json_response({"error": "Invalid limit parameter"}, status=400)
+        return web.json_response(
+            build_quotes(exchange, query=query, limit=limit),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -410,6 +459,7 @@ def create_web_app(exchange, server_stats) -> web.Application:
 
     app.router.add_get("/", index)
     app.router.add_get("/api/snapshot", snapshot)
+    app.router.add_get("/api/quotes", quotes_endpoint)
     app.router.add_get("/api/accounts/{broker}/{user}/activity", activity)
     app.router.add_get("/api/accounts/{broker}/{user}/history", history)
     app.router.add_static("/static", STATIC_DIR)

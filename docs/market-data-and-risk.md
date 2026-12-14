@@ -230,8 +230,8 @@ DEDUP UPSERT KEYS(ts, product_id);
 
 ## 6. 分阶段实施路线
 
-| 阶段 | 核心交付 | 依赖改动范围 |
-| --- | --- | --- |
-| **Phase 1：合约自动持久化与热加载** | 1. QuestDB 建 `ctp_instrument` 表；<br>2. `watcher` 盘前自动写入全市场合约；<br>3. `paperctp` 解耦 `config` 哈希并支持启动/定时从 QuestDB 同步全市场合约 + 品种费率/保证金覆盖。 | `ctp.luajit/examples/watcher` + `paperctp/market.py`, `exchange.py` |
-| **Phase 2：实时盘口同步与一期结构风控** | 1. `paperctp` 完成 `TICK` 持久化节流 + 单边涨跌停盘口兼容；<br>2. 新增 QuestDB 实时/收盘盘口同步器（含自动日切）；<br>3. WebUI 新增**敞口 / 实际杠杆 / 涨跌停板压力测试**卡片。 | `paperctp` 服务端 + WebUI |
-| **Phase 3：历史日线与 VaR 风控引擎** | 1. QuestDB 建 `ctp_product_daily` 并完成历史 250 日冷启动回填 + 每日 `ctp_daily` 自动汇总任务；<br>2. `paperctp` 增加风控模块（历史模拟 VaR / CVaR + 参数法 Component VaR）；<br>3. WebUI 增加风险分析面板与单品种风险贡献列。 | 离线同步脚本 + `paperctp/risk.py` + WebUI |
+| 阶段 | 状态 | 核心交付 | 依赖改动范围 |
+| --- | --- | --- | --- |
+| **Phase 1：合约自动持久化与热加载** | **已完成** | 1. QuestDB 建 `ctp_instrument` 表（含一次性冷启动脚本 `tools/seed_instruments_qdb.py`）；<br>2. `ctp.luajit/examples/watcher` 盘前自动写入全市场期货合约；<br>3. `paperctp` 解耦 `config` 哈希并支持启动/定时从 QuestDB 同步可交易合约 + 品种费率/保证金覆盖。 | `ctp.luajit/examples/watcher` + `paperctp/market.py`, `exchange.py`, `questdb.py` |
+| **Phase 2：实时盘口同步与一期结构风控** | **进行中**（1–2 已完成，3 待开发） | 1. ✅ `paperctp` 完成 `TICK`/净值持久化节流、回滚保护 + 单边涨跌停盘口兼容；<br>2. ✅ 新增 QuestDB 实时/收盘盘口同步器（含自动日切）；<br>3. ⬜ WebUI 新增**敞口 / 实际杠杆 / 涨跌停板压力测试**卡片。 | `paperctp` 服务端 + WebUI |
+| **Phase 3：历史日线与 VaR 风控引擎** | **待开发** | 1. QuestDB 建 `ctp_product_daily` 并完成历史 250 日冷启动回填 + 每日 `ctp_daily` 自动汇总任务；<br>2. `paperctp` 增加风控模块（历史模拟 VaR / CVaR + 参数法 Component VaR）；<br>3. WebUI 增加风险分析面板与单品种风险贡献列。 | 离线同步脚本 + `paperctp/risk.py` + WebUI |

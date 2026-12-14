@@ -337,6 +337,100 @@ class QuestDBIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("IM2703", server.exchange.instruments)
             self.assertIn("IM2703", server.exchange.quotes)
 
+    async def test_rejected_order_preserves_unpersisted_questdb_quotes_and_initial_sync_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "paper.sqlite")
+            market = Market(day="20261211")
+            async with await start_server(
+                0, market, state_path=state_path,
+                questdb_url=self.qdb.url, questdb_interval=60.0,
+            ) as server:
+                # Initial cold load persists immediately so SQLite snapshot already has quotes.
+                self.assertFalse(server.exchange._quotes_dirty)  # noqa: SLF001
+                self.assertEqual(server.exchange.quotes["IM2703"].last, Decimal("7200.4"))
+
+                # Push a new tick that stays unpersisted in memory due to 30s throttle.
+                self.qdb.ticks.append([
+                    "IM2703", "20261211", 7205.0, 7204.8, 10, 7205.2, 8,
+                    "2026-12-11T06:55:05.000000Z", "2026-12-11T06:55:05.050000Z",
+                ])
+                applied = await server.questdb.poll_once()
+                self.assertEqual(applied, 1)
+                self.assertTrue(server.exchange._quotes_dirty)  # noqa: SLF001
+                self.assertEqual(server.exchange.quotes["IM2703"].last, Decimal("7205.0"))
+
+                # Trigger a rejected mutating request (off-tick price) -> must NOT roll back quotes/marks.
+                port = server.sockets[0].getsockname()[1]
+                reader, writer = await open_client(port)
+                try:
+                    self.assertEqual(await send_cmd(reader, writer, "HELLO", "3"), ["OK"])
+                    await send_cmd(reader, writer, "AUTH", "1", "9999", "trader1", "app1")
+                    await send_cmd(reader, writer, "LOGIN", "2", "9999", "trader1")
+                    await send_cmd(reader, writer, "SETTLE", "3", "9999", "trader1")
+                    # LOGIN persisted state; push another throttled tick so _quotes_dirty is True again.
+                    self.qdb.ticks.append([
+                        "IM2703", "20261211", 7206.0, 7205.8, 10, 7206.2, 8,
+                        "2026-12-11T06:55:10.000000Z", "2026-12-11T06:55:10.050000Z",
+                    ])
+                    await server.questdb.poll_once()
+                    self.assertTrue(server.exchange._quotes_dirty)  # noqa: SLF001
+
+                    rejected = await send_cmd(
+                        reader, writer, "INSERT", "4", "IM2703", "1", "0", "0", "7206.1", "1",
+                    )
+                    self.assertEqual(rejected[:4], ["ERROR", "4", "INSERT", "1"])
+                    # Unpersisted quote must survive the RequestError rollback intact.
+                    self.assertEqual(server.exchange.quotes["IM2703"].last, Decimal("7206.0"))
+                    self.assertEqual(server.exchange.marks["IM2703"], Decimal("7206.0"))
+                    self.assertTrue(server.exchange._quotes_dirty)  # noqa: SLF001
+
+                    # Open a position and push two rapid price moves: history throttling keeps SQLite writes calm.
+                    await send_cmd(reader, writer, "INSERT", "5", "IM2703", "2", "0", "0", "7206.0", "1")
+                    for _ in range(3):  # accepted + trade + done
+                        await asyncio.wait_for(reader.readline(), timeout=2.0)
+                    rev_after_trade = server.exchange.revision
+                    self.qdb.ticks.append([
+                        "IM2703", "20261211", 7208.0, 7207.8, 10, 7208.2, 8,
+                        "2026-12-11T06:55:11.000000Z", "2026-12-11T06:55:11.050000Z",
+                    ])
+                    await server.questdb.poll_once()
+                    # Immediate passive tick within history_interval does not spam SQLite snapshots.
+                    self.assertEqual(server.exchange.revision, rev_after_trade)
+                    self.assertTrue(server.exchange._quotes_dirty)  # noqa: SLF001
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+    async def test_non_trading_instruments_skipped_and_fresh_cold_start_adopts_day(self):
+        self.qdb.instruments.extend([
+            ["rb2501", "SHFE", "rb", 10, 1.0, 0.10, 0.10, False],
+            ["cu2501", "SHFE", "cu", 5, 10.0, 0.12, 0.12, 0],
+        ])
+        self.qdb.ticks.append([
+            "IM2703", "20990105", 7210.0, 7209.8, 10, 7210.2, 10,
+            "2099-01-04T13:00:01.000000Z", "2099-01-04T13:00:01.050000Z",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "fresh.sqlite")
+            async with await start_server(
+                0, Market(), state_path=state_path,
+                questdb_url=self.qdb.url, questdb_interval=60.0,
+            ) as server:
+                self.assertNotIn("rb2501", server.exchange.instruments)
+                self.assertNotIn("cu2501", server.exchange.instruments)
+                self.assertIn("IM2703", server.exchange.instruments)
+                # Brand-new empty state with no explicit trading_day adopts future trading_day without rolling.
+                self.assertEqual(server.exchange.day, "20990105")
+                self.assertEqual(server.exchange.initial_day, "20990105")
+
+    async def test_questdb_and_replay_mutually_exclusive(self):
+        with self.assertRaisesRegex(ValueError, "cannot be used together"):
+            await start_server(
+                0, Market(day="20261211"),
+                replay=[("DAY", "20261212", None, None)],
+                questdb_url=self.qdb.url,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

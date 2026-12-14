@@ -57,7 +57,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(resp.status, 200)
                         self.assertIn(expected_ct, resp.headers.get("Content-Type", ""))
 
-                # Empty snapshot before any account logs in still shows configured quotes.
+                # Empty snapshot before any account logs in still shows configured quotes by default.
                 async with http.get(f"{base_url}/api/snapshot") as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
@@ -65,6 +65,28 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(empty["server"]["trading_day"], "20270104")
                     self.assertEqual(empty["accounts"], [])
                     self.assertEqual([q["symbol"] for q in empty["quotes"]], ["m2701", "rb2701"])
+
+                # Snapshot with quotes=0 omits quotes array while preserving server quote count.
+                async with http.get(f"{base_url}/api/snapshot?quotes=0") as resp:
+                    self.assertEqual(resp.status, 200)
+                    slim = await resp.json()
+                    self.assertNotIn("quotes", slim)
+                    self.assertEqual(slim["server"]["quotes"], 2)
+
+                # Dedicated quotes endpoint supports filtering and bounded limit.
+                async with http.get(f"{base_url}/api/quotes?q=rb") as resp:
+                    self.assertEqual(resp.status, 200)
+                    qdata = await resp.json()
+                    self.assertEqual(qdata["total"], 2)
+                    self.assertEqual(qdata["matched"], 1)
+                    self.assertEqual([q["symbol"] for q in qdata["quotes"]], ["rb2701"])
+                async with http.get(f"{base_url}/api/quotes?limit=1") as resp:
+                    self.assertEqual(resp.status, 200)
+                    qdata = await resp.json()
+                    self.assertEqual(qdata["matched"], 2)
+                    self.assertEqual(len(qdata["quotes"]), 1)
+                async with http.get(f"{base_url}/api/quotes?limit=bad") as resp:
+                    self.assertEqual(resp.status, 400)
 
                 # Mutating HTTP methods are strictly rejected with 405.
                 for method in ("POST", "PUT", "DELETE"):
@@ -198,6 +220,24 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                         # Same last price -> balance unchanged, should not add duplicate tick point.
                         "TICK\t6\t20270104\trb2701\t3519\t3521\t3520\t3300\t3700\t4\t4\t09:32:00",
                     ])
+                    # With SQLite enabled, in-memory equity_history only retains the latest point for dedup.
+                    acct = server.exchange.accounts[("9999", "seeded")]
+                    self.assertEqual(len(acct.equity_history), 1)
+
+                    # Add enough distinct ticks to exercise SQLite-side downsampling.
+                    more_ticks = [
+                        f"TICK\t{10 + i}\t20270104\trb2701\t{3520 + i}\t{3522 + i}\t{3521 + i}\t3300\t3700\t4\t4\t09:33:{i:02d}"
+                        for i in range(1, 18)
+                    ]
+                    await self._send_lines(tcp_port, ["HELLO\t3", *more_ticks])
+                    self.assertEqual(len(acct.equity_history), 1)
+                    async with http.get(f"{server.web.url}/api/accounts/9999/seeded/history?limit=5") as resp:
+                        self.assertEqual(resp.status, 200)
+                        sampled = await resp.json()
+                        self.assertEqual(len(sampled["points"]), 5)
+                        self.assertEqual(sampled["points"][0]["event"], "init")
+                        self.assertEqual(sampled["points"][0]["balance"], "500000.00")
+                        self.assertEqual(sampled["points"][-1]["balance"], "500370.00")
 
             # Restart against the same SQLite DB and verify account & equity history persist intact.
             async with await start_server(0, market, host=LOOPBACK, state_path=state_path, web_port=0) as server:
@@ -205,9 +245,12 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                     async with http.get(f"{server.web.url}/api/accounts/9999/seeded/history") as resp:
                         self.assertEqual(resp.status, 200)
                         hist = await resp.json()
-                        self.assertEqual([p["event"] for p in hist["points"]], ["init", "trade", "tick"])
+                        self.assertEqual(len(hist["points"]), 20)
+                        self.assertEqual(hist["points"][0]["event"], "init")
+                        self.assertEqual(hist["points"][1]["event"], "trade")
+                        self.assertEqual(hist["points"][2]["event"], "tick")
                         self.assertEqual(hist["points"][0]["balance"], "500000.00")
-                        self.assertEqual(hist["points"][-1]["balance"], "500190.00")
+                        self.assertEqual(hist["points"][-1]["balance"], "500370.00")
 
 
 if __name__ == "__main__":

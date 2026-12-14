@@ -70,9 +70,9 @@ uv run paperctp --market fixtures/demo_market.json --web-port 18615
 uv run paperctp --market fixtures/demo_market.json --questdb http://192.168.5.18:9000 --web-port 18615
 ```
 
-开启 `--questdb <URL>`（或环境变量 `PAPERCTP_QUESTDB_URL`）后，服务端启动时会从 QuestDB 冷加载 `ctp_instrument` 全市场期货合约、`ctp_daily` 涨跌停板与 `ctp_tick` 最新盘口（支持缺一侧报价的涨跌停/冷门单边盘口），并在后台按 `--questdb-interval`（默认 `1.0s`）增量轮询：对存在活跃挂单/条件单的合约逐笔回放撮合，对其余合约拉取按 `ts` 分区裁剪的最新快照，同时按 `--questdb-instrument-interval`（默认 `300s`）刷新合约与涨跌停板并支持交易日自动日切。可使用 `uv run python tools/seed_instruments_qdb.py --profile simnow-7x24 --qdb http://192.168.5.18:9000` 从 SimNow/实盘通道拉取全市场合约并写入 `ctp_instrument`。
+开启 `--questdb <URL>`（或环境变量 `PAPERCTP_QUESTDB_URL`，不可与 `--replay` 同时启用）后，服务端启动时会从 QuestDB 冷加载 `ctp_instrument` 全市场可交易期货合约（自动跳过 `is_trading = false`）、`ctp_daily` 涨跌停板与 `ctp_tick` 最新盘口（支持缺一侧报价的涨跌停/冷门单边盘口，并立即持久化初始快照），随后在后台按 `--questdb-interval`（默认 `1.0s`）增量轮询：对存在活跃挂单/条件单的合约逐笔回放撮合，对其余合约拉取按 `ts` 分区裁剪的最新快照（纯盯市净值采样默认 15s 节流），同时按 `--questdb-instrument-interval`（默认 `300s`）刷新合约与涨跌停板并支持交易日自动日切。日常由 `ctp.luajit/examples/watcher` 在盘前自动写入 `ctp_instrument`，冷启动或手工补录也可使用 `uv run python tools/seed_instruments_qdb.py --profile simnow-7x24 --questdb http://192.168.5.18:9000`。
 
-开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面：通过顶部账户选择框切换任意系统已登记账户（无需客户端当前在线），查看账户余额与风险度、历史资金净值曲线（随开户/成交/行情盯市/日切持久化记录到 SQLite `account_history`）、当前今昨仓持仓，以及当日委托、当日成交、当前盘口与历史日结 Tab（支持 `--web-host` 单独指定监听地址）。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)，后续实时行情、全市场合约同步与持仓风险指标（VaR）规划见 [docs/market-data-and-risk.md](docs/market-data-and-risk.md)。
+开启 `--web-port 18615` 后，浏览器访问 `http://127.0.0.1:18615/` 即可打开只读监控界面：通过顶部账户选择框切换任意系统已登记账户（无需客户端当前在线），查看账户余额与风险度、历史资金净值曲线（持久化到 SQLite `account_history`，支持数据库侧等距降采样）、当前今昨仓持仓，以及当日委托、当日成交、当前盘口与历史日结 Tab（支持 `--web-host` 单独指定监听地址）。只读 HTTP API 提供 `/api/snapshot`（支持 `?quotes=0` 轻量轮询）、`/api/quotes`（支持 `?q=` 筛选与 `?limit=` 限流）、`/api/accounts/{broker}/{user}/activity` 与 `/api/accounts/{broker}/{user}/history`。也支持 `uv run python -m paperctp ...`。调研背景与 CTP 语义演进见 [docs/ctp-research-roadmap.md](docs/ctp-research-roadmap.md)，后续实时行情、全市场合约同步与持仓风险指标（VaR）规划见 [docs/market-data-and-risk.md](docs/market-data-and-risk.md)。
 
 ### 已接通的 CTP 交易接口
 
