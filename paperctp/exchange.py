@@ -384,6 +384,44 @@ class Exchange:
             self.record_equity(identity, "init", force=True)
         return self.accounts[identity]
 
+    def deposit(self, identity, amount):
+        account = self.accounts.get(identity)
+        require(account is not None, "4", "Account not found")
+        require(amount > 0, "1", "Deposit amount must be positive")
+        account.cash += amount
+        account.pre_balance += amount
+        self.record_equity(identity, "deposit", force=True)
+        return amount, account.funds(self)
+
+    def withdraw(self, identity, amount):
+        account = self.accounts.get(identity)
+        require(account is not None, "4", "Account not found")
+        require(amount > 0, "1", "Withdraw amount must be positive")
+        available = account.funds(self)[1]
+        require(available >= amount, "6", "Insufficient available funds")
+        account.cash -= amount
+        account.pre_balance -= amount
+        self.record_equity(identity, "withdraw", force=True)
+        return -amount, account.funds(self)
+
+    def reset_funds(self, identity, amount=None):
+        account = self.accounts.get(identity)
+        require(account is not None, "4", "Account not found")
+        if amount is None:
+            seeded_cash = self.market.accounts.get(identity)
+            target = seeded_cash if seeded_cash is not None else self.market.starting_cash
+        else:
+            require(amount >= 0, "1", "Target balance must be non-negative")
+            target = amount
+        balance, _, margin, frozen_margin, _, _, _, frozen_fee, _ = account.funds(self)
+        required = margin + frozen_margin + frozen_fee
+        require(target >= required, "6", "Target balance below required margin")
+        delta = target - balance
+        account.cash += delta
+        account.pre_balance += delta
+        self.record_equity(identity, "reset", force=True)
+        return delta, account.funds(self)
+
     def record_equity(self, identity, event, *, force=False, min_interval=0):
         account = self.accounts[identity]
         balance, available, margin, _, commission, close_profit, position_profit, _, _ = account.funds(self)

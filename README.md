@@ -104,7 +104,7 @@ uv run paperctp --market fixtures/demo_market.json --questdb http://192.168.5.18
 
 ### 协议控制命令与 `paperctp-ctl`
 
-完成 `HELLO` 的连接可发送只读监控命令 `STATUS`；写操作（`TICK`、`DAY`、`STEP`）在服务端设置了 `--control-token` / `PAPERCTP_CONTROL_TOKEN` 时需先发送 `CTL <id> <token>` 鉴权（Tab 分隔、换行结尾）：
+完成 `HELLO` 的连接可发送只读监控命令 `STATUS`；写操作（`TICK`、`DAY`、`STEP`、`DEPOSIT`、`WITHDRAW`、`RESET`）在服务端设置了 `--control-token` / `PAPERCTP_CONTROL_TOKEN` 时需先发送 `CTL <id> <token>` 鉴权（Tab 分隔、换行结尾）：
 
 ```text
 CTL <id> <token>
@@ -112,10 +112,14 @@ STATUS <id>
 TICK <id> <YYYYMMDD> <symbol> <bid> <ask> <last> <lower> <upper> <bid_volume> <ask_volume> <HH:MM:SS>
 DAY <id> <YYYYMMDD>
 STEP <id>
+DEPOSIT <id> <broker> <user> <amount>
+WITHDRAW <id> <broker> <user> <amount>
+RESET <id> <broker> <user> [amount]
 ```
 
 - `STATUS`：只读监控命令（不写盘、不改状态），依次返回 `trading_day`、`uptime_sec`、`clients`、`accounts`、`active_orders`、`orders`、`trades`、`quotes`、`replay_cursor`、`replay_total`、`revision`。
 - `TICK` / `DAY` / `STEP`：注入盘口快照、推进交易日、或按 `--replay ticks.jsonl` 逐条回放。
+- `DEPOSIT` / `WITHDRAW` / `RESET`：对已存在账户进行资金入金、出金（不可超过可用资金）或资金重置（仅调整目标总权益，保留现有持仓与挂单，目标金额不可低于当前占用与冻结保证金/手续费；不传 `amount` 时重置回该账户默认初始资金），同步调整 `pre_balance` 避免污染当日盈亏并写入 `account_history`。
 
 推荐使用内置 CLI `paperctp-ctl`（默认连接 `127.0.0.1:18614`，支持 `--host` / `--port` / `--timeout` / `--token`）：
 
@@ -124,8 +128,11 @@ uv run paperctp-ctl ping                                # 本机存活探针
 uv run paperctp-ctl --host 192.168.5.10 ping            # 局域网存活探针
 uv run paperctp-ctl --host 192.168.5.10 status          # key=value 运行指标
 uv run paperctp-ctl --host 192.168.5.10 status --json   # JSON 指标，便于脚本/看板采集
-uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" day 20270105  # 推进交易日
-uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" step          # 推进一条回放事件
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" day 20270105                 # 推进交易日
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" step                         # 推进一条回放事件
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" deposit 9999 paper 500000    # 账户入金
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" withdraw 9999 paper 100000   # 账户出金
+uv run paperctp-ctl --host 192.168.5.10 --token "$TOKEN" reset 9999 paper 10000000    # 重置账户资金（保留持仓与挂单）
 ```
 
 ### 日志与优雅退出

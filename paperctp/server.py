@@ -32,8 +32,9 @@ ARG_COUNTS = {
     "POSITIONS": (1, 5), "ORDERS": (1, 8), "TRADES": (1, 8),
     "INSTRUMENT": (2, 5), "DEPTH": (3,), "INSERT": (7, 10, 12), "CANCEL": (6,),
     "TICK": (11,), "DAY": (2,), "STEP": (1,), "SETTLEMENTS": (1, 2), "STATUS": (1,),
+    "DEPOSIT": (4,), "WITHDRAW": (4,), "RESET": (3, 4),
 }
-MUTATING = {"LOGIN", "INSERT", "CANCEL", "TICK", "DAY", "STEP"}
+MUTATING = {"LOGIN", "INSERT", "CANCEL", "TICK", "DAY", "STEP", "DEPOSIT", "WITHDRAW", "RESET"}
 logger = logging.getLogger("paperctp")
 
 
@@ -130,6 +131,10 @@ class Session:
             require(self.state != "connected", "2", "HELLO required")
             require(self.control_authorized, "3", "Control authorization required")
             return self.market_command(command, args)
+        if command in ("DEPOSIT", "WITHDRAW", "RESET"):
+            require(self.state != "connected", "2", "HELLO required")
+            require(self.control_authorized, "3", "Control authorization required")
+            return self.funds_command(command, args)
 
         require(self.state == "settled", "2", "Settlement required")
         id_, *filters = args
@@ -214,6 +219,30 @@ class Session:
             logger.info("day_roll from=%s to=%s peer=%s", previous, exchange.day, self.peer)
             exchange.notify(None, "DAY", (exchange.day,))
         return [response]
+
+    def funds_command(self, command, args):
+        id_, broker, user, *extra = args
+        self.validate_identifiers(broker, user)
+        identity = (broker, user)
+        if extra:
+            require(PRICE.fullmatch(extra[0]), "1", "Invalid amount")
+            amount = Decimal(extra[0])
+        else:
+            amount = None
+        if command == "DEPOSIT":
+            delta, funds = self.exchange.deposit(identity, amount)
+        elif command == "WITHDRAW":
+            delta, funds = self.exchange.withdraw(identity, amount)
+        else:
+            delta, funds = self.exchange.reset_funds(identity, amount)
+        balance, available, margin, _, _, _, _, _, pre_balance = funds
+        logger.info("funds_adjust op=%s broker=%s user=%s delta=%s balance=%s available=%s peer=%s",
+                    command.lower(), broker, user, format(delta, ".2f"),
+                    format(balance, ".2f"), format(available, ".2f"), self.peer)
+        return [(command, id_, broker, user,
+                 format(delta, ".2f"), format(balance, ".2f"),
+                 format(available, ".2f"), format(margin, ".2f"),
+                 format(pre_balance, ".2f"))]
 
     def advance(self, expected, next_state):
         require(self.state == expected, "2", "Unexpected session state")
@@ -635,7 +664,7 @@ def main():
     parser.add_argument("--questdb-instrument-interval", type=float, default=300.0,
                         help="QuestDB instrument/limit refresh interval in seconds (default: 300.0)")
     parser.add_argument("--control-token",
-                        help="Require CTL token before TICK/DAY/STEP (default: PAPERCTP_CONTROL_TOKEN)")
+                        help="Require CTL token before write control commands (default: PAPERCTP_CONTROL_TOKEN)")
     parser.add_argument("--log-level", choices=("debug", "info", "warn", "warning", "error", "off"),
                         help="Log level (default: PAPERCTP_LOG_LEVEL or info)")
     parser.add_argument("--log-format", choices=("auto", "text", "journal"),

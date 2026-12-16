@@ -14,7 +14,9 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 
-from paperctp.ctl import ping, query_status, send_day, send_step
+from paperctp.ctl import (
+    ping, query_status, send_day, send_deposit, send_reset, send_step, send_withdraw,
+)
 from paperctp.exchange import load_replay
 from paperctp.log import PaperFormatter, configure_logging, stderr_is_journal
 from paperctp.market import Market
@@ -156,6 +158,157 @@ class StatusAndCtlTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stepped, {"cursor": 1, "trading_day": "20270105", "result": "OK"})
                 rolled = await asyncio.to_thread(send_day, "20270106", port, token="secret-ops")
                 self.assertEqual(rolled, "20270106")
+
+    async def test_funds_deposit_withdraw_reset_and_persistence(self):
+        market = Market.load(ROOT / "fixtures" / "demo_market.json")
+        market.day = "20270104"
+        with TemporaryDirectory(prefix=".paperctp-check-", dir=ROOT) as directory:
+            state_path = Path(directory) / "paper.sqlite"
+            async with await start_server(0, market, host=LOOPBACK, state_path=state_path,
+                                          control_token="ops-secret", web_port=0) as server:
+                port = server.sockets[0].getsockname()[1]
+                web_url = server.web.url
+                # Seed account with positions from demo_market + one floating PnL tick + one resting conditional order.
+                reader, writer = await asyncio.open_connection(LOOPBACK, port)
+                try:
+                    for line in (
+                        "HELLO\t3\n",
+                        "CTL\t0\tops-secret\n",
+                        "AUTH\t1\t9999\tglfstrm\tapp\n",
+                        "LOGIN\t2\t9999\tglfstrm\n",
+                        "SETTLE\t3\t9999\tglfstrm\n",
+                    ):
+                        writer.write(line.encode("ascii"))
+                        await writer.drain()
+                        await asyncio.wait_for(reader.readline(), 2)
+                    # Push rb2701 mark from 3500 -> 3550 (+1000 position profit on 2 lots * 10 multiplier).
+                    writer.write(b"TICK\t4\t20270104\trb2701\t3549\t3551\t3550\t3300\t3700\t5\t5\t09:31:00\n")
+                    await writer.drain()
+                    await asyncio.wait_for(reader.readline(), 2)
+                    # Conditional open order freezes margin (3500 * 10 * 0.1 = 3500).
+                    writer.write(b"INSERT\t5\trb2701\t1\t0\t0\t3500\t1\t2\t3\t1\t5\t3600\n")
+                    await writer.drain()
+                    await asyncio.wait_for(reader.readline(), 2)
+                    await asyncio.wait_for(reader.readline(), 2)
+
+                    # Unauthenticated or unknown-account requests fail.
+                    with self.assertRaisesRegex(RuntimeError, "Server error 3"):
+                        await asyncio.to_thread(send_deposit, "9999", "glfstrm", "500000", port)
+                    with self.assertRaisesRegex(RuntimeError, "Server error 4"):
+                        await asyncio.to_thread(send_deposit, "9999", "missing", "500000", port, token="ops-secret")
+                    with self.assertRaisesRegex(RuntimeError, "Server error 1"):
+                        await asyncio.to_thread(send_deposit, "9999", "glfstrm", "0", port, token="ops-secret")
+
+                    # Initial balance: 1,000,000 + 1,000 = 1,001,000.00; margin: rb 7000 + m 8700 = 15700; frozen: 3500.
+                    dep = await asyncio.to_thread(
+                        send_deposit, "9999", "glfstrm", "500000", port, token="ops-secret"
+                    )
+                    self.assertEqual(dep, {
+                        "broker": "9999",
+                        "user": "glfstrm",
+                        "delta": "500000.00",
+                        "balance": "1501000.00",
+                        "available": "1481800.00",
+                        "margin": "15700.00",
+                        "pre_balance": "1500000.00",
+                    })
+
+                    # Withdraw exceeding available fails without mutating state.
+                    with self.assertRaisesRegex(RuntimeError, "Server error 6"):
+                        await asyncio.to_thread(
+                            send_withdraw, "9999", "glfstrm", "1481800.01", port, token="ops-secret"
+                        )
+
+                    wd = await asyncio.to_thread(
+                        send_withdraw, "9999", "glfstrm", "200000", port, token="ops-secret"
+                    )
+                    self.assertEqual(wd, {
+                        "broker": "9999",
+                        "user": "glfstrm",
+                        "delta": "-200000.00",
+                        "balance": "1301000.00",
+                        "available": "1281800.00",
+                        "margin": "15700.00",
+                        "pre_balance": "1300000.00",
+                    })
+
+                    # Reset below required margin (15700 + 3500 = 19200) is rejected.
+                    with self.assertRaisesRegex(RuntimeError, "Server error 6"):
+                        await asyncio.to_thread(
+                            send_reset, "9999", "glfstrm", "19199.99", port, token="ops-secret"
+                        )
+
+                    # Reset target balance to 10,000,000 via CLI subprocess; positions & resting order stay intact.
+                    ctl = await asyncio.to_thread(
+                        subprocess.run,
+                        [sys.executable, "-m", "paperctp.ctl", "--host", LOOPBACK, "--port", str(port),
+                         "--token", "ops-secret", "reset", "9999", "glfstrm", "10000000", "--json"],
+                        cwd=ROOT, capture_output=True, text=True, check=True, timeout=5,
+                    )
+                    reset_res = json.loads(ctl.stdout)
+                    self.assertEqual(reset_res, {
+                        "broker": "9999",
+                        "user": "glfstrm",
+                        "delta": "8699000.00",
+                        "balance": "10000000.00",
+                        "available": "9980800.00",
+                        "margin": "15700.00",
+                        "pre_balance": "9999000.00",
+                    })
+
+                    # Verify ACCOUNT query sees updated balance and unchanged day PnL (+1000.00).
+                    writer.write(b"ACCOUNT\t6\t9999\tglfstrm\n")
+                    await writer.drain()
+                    acct_row = (await asyncio.wait_for(reader.readline(), 2)).decode("ascii").strip().split("\t")
+                    self.assertEqual(acct_row[0], "ACCOUNT")
+                    self.assertEqual(acct_row[4], "10000000.00")  # balance
+                    self.assertEqual(acct_row[5], "9980800.00")   # available
+                    self.assertEqual(acct_row[6], "15700.00")     # margin
+                    self.assertEqual(acct_row[7], "3500.00")      # frozen_margin
+                    self.assertEqual(acct_row[10], "1000.00")     # position_profit
+                    self.assertEqual(acct_row[12], "9999000.00")  # pre_balance
+
+                    # Positions and active order remain untouched.
+                    account = server.exchange.accounts[("9999", "glfstrm")]
+                    self.assertEqual(account.positions[("rb2701", "2", "2")].volume, 2)
+                    self.assertEqual(account.positions[("m2701", "3", "1")].volume, 1)
+                    self.assertEqual(account.positions[("m2701", "3", "2")].volume, 2)
+                    self.assertEqual(len(server.exchange.active_orders["rb2701"]), 1)
+
+                    # Default reset (without explicit amount) restores account starting cash (1,000,000.00).
+                    default_reset = await asyncio.to_thread(
+                        send_reset, "9999", "glfstrm", None, port, token="ops-secret"
+                    )
+                    self.assertEqual(default_reset["balance"], "1000000.00")
+                    self.assertEqual(default_reset["delta"], "-9000000.00")
+
+                    # Set back to 10M before shutdown to verify SQLite durability on restart.
+                    await asyncio.to_thread(
+                        send_reset, "9999", "glfstrm", "10000000", port, token="ops-secret"
+                    )
+
+                    # Verify WebUI history labels include deposit/withdraw/reset.
+                    import aiohttp
+                    async with aiohttp.ClientSession() as http:
+                        async with http.get(f"{web_url}/api/accounts/9999/glfstrm/history") as resp:
+                            self.assertEqual(resp.status, 200)
+                            history = await resp.json()
+                            events = [(p["event"], p["event_label"]) for p in history["points"]]
+                            self.assertIn(("deposit", "入金"), events)
+                            self.assertIn(("withdraw", "出金"), events)
+                            self.assertIn(("reset", "资金重置"), events)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            # Restart against the same SQLite state file and verify 10M balance & positions persisted.
+            async with await start_server(0, market, host=LOOPBACK, state_path=state_path) as restarted:
+                account = restarted.exchange.accounts[("9999", "glfstrm")]
+                funds = account.funds(restarted.exchange)
+                self.assertEqual(format(funds[0], ".2f"), "10000000.00")
+                self.assertEqual(format(funds[1], ".2f"), "9980800.00")
+                self.assertEqual(account.positions[("rb2701", "2", "2")].volume, 2)
+                self.assertEqual(len(restarted.exchange.active_orders["rb2701"]), 1)
 
 
 class GracefulShutdownTest(unittest.TestCase):

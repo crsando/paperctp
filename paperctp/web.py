@@ -57,6 +57,9 @@ HISTORY_EVENT_LABELS = {
     "trade": "成交",
     "tick": "行情盯市",
     "day_roll": "日切结算",
+    "deposit": "入金",
+    "withdraw": "出金",
+    "reset": "资金重置",
 }
 
 
